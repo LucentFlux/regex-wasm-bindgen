@@ -1,0 +1,130 @@
+name: WASM Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Run WASM Tests in Browser
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-action@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Run WASM tests in headless Chrome
+        id: test
+        run: |
+          # Run tests and capture output
+          set +e
+          OUTPUT=$(wasm-pack test --headless --chrome 2>&1)
+          TEST_EXIT_CODE=$?
+          set -e
+
+          echo "$OUTPUT"
+
+          # Parse test results
+          if echo "$OUTPUT" | grep -q "test result:"; then
+            RESULT_LINE=$(echo "$OUTPUT" | grep "test result:")
+
+            # Extract passed and failed counts
+            PASSED=$(echo "$RESULT_LINE" | grep -oP '\d+(?= passed)' || echo "0")
+            FAILED=$(echo "$RESULT_LINE" | grep -oP '\d+(?= failed)' || echo "0")
+            IGNORED=$(echo "$RESULT_LINE" | grep -oP '\d+(?= ignored)' || echo "0")
+
+            TOTAL=$((PASSED + FAILED))
+
+            if [ "$TOTAL" -gt 0 ]; then
+              PERCENTAGE=$((PASSED * 100 / TOTAL))
+            else
+              PERCENTAGE=0
+            fi
+
+            echo "## Test Results" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "| Metric | Count |" >> $GITHUB_STEP_SUMMARY
+            echo "|--------|-------|" >> $GITHUB_STEP_SUMMARY
+            echo "| ✅ Passed | $PASSED |" >> $GITHUB_STEP_SUMMARY
+            echo "| ❌ Failed | $FAILED |" >> $GITHUB_STEP_SUMMARY
+            echo "| ⏭️ Ignored | $IGNORED |" >> $GITHUB_STEP_SUMMARY
+            echo "| 📊 Total | $TOTAL |" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "**Pass Rate: ${PERCENTAGE}%**" >> $GITHUB_STEP_SUMMARY
+
+            echo "passed=$PASSED" >> $GITHUB_OUTPUT
+            echo "failed=$FAILED" >> $GITHUB_OUTPUT
+            echo "total=$TOTAL" >> $GITHUB_OUTPUT
+            echo "percentage=$PERCENTAGE" >> $GITHUB_OUTPUT
+          else
+            echo "## Test Results" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "⚠️ Could not parse test results" >> $GITHUB_STEP_SUMMARY
+          fi
+
+          exit $TEST_EXIT_CODE
+
+      - name: Create test results badge data
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          PERCENTAGE="${{ steps.test.outputs.percentage }}"
+          if [ -z "$PERCENTAGE" ]; then
+            PERCENTAGE="0"
+          fi
+
+          # Determine badge color
+          if [ "$PERCENTAGE" -ge 90 ]; then
+            COLOR="brightgreen"
+          elif [ "$PERCENTAGE" -ge 70 ]; then
+            COLOR="green"
+          elif [ "$PERCENTAGE" -ge 50 ]; then
+            COLOR="yellow"
+          elif [ "$PERCENTAGE" -ge 25 ]; then
+            COLOR="orange"
+          else
+            COLOR="red"
+          fi
+
+          echo "Badge: ${PERCENTAGE}% - ${COLOR}"
+
+  # Separate job to run native tests (for comparison)
+  native-check:
+    name: Native Rust Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-action@stable
+
+      - name: Check compilation
+        run: cargo check --lib
+
+      - name: Run native tests
+        run: cargo test --lib
