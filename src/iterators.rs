@@ -1,12 +1,7 @@
-//! Iterator types for regex matching.
-
 use crate::captures::Captures;
 use crate::match_impl::Match;
 use crate::regex_impl::Regex;
 
-/// An iterator over all non-overlapping matches in a haystack.
-///
-/// This struct is created by the [`Regex::find_iter`] method.
 pub struct Matches<'r, 'h> {
     regex: &'r Regex,
     haystack: &'h str,
@@ -35,10 +30,8 @@ impl<'r, 'h> Iterator for Matches<'r, 'h> {
 
         let m = self.regex.find_at(self.haystack, self.last_end)?;
 
-        // Handle empty matches to avoid infinite loops
         if m.is_empty() {
             if self.last_match_empty {
-                // Move forward by one character
                 if self.last_end < self.haystack.len() {
                     let next_char_boundary = self.haystack[self.last_end..]
                         .char_indices()
@@ -63,9 +56,6 @@ impl<'r, 'h> Iterator for Matches<'r, 'h> {
     }
 }
 
-/// An iterator over all capture groups for all matches in a haystack.
-///
-/// This struct is created by the [`Regex::captures_iter`] method.
 pub struct CaptureMatches<'r, 'h> {
     regex: &'r Regex,
     haystack: &'h str,
@@ -95,10 +85,8 @@ impl<'r, 'h> Iterator for CaptureMatches<'r, 'h> {
         let caps = self.regex.captures_at(self.haystack, self.last_end)?;
         let m = caps.get(0)?;
 
-        // Handle empty matches to avoid infinite loops
         if m.is_empty() {
             if self.last_match_empty {
-                // Move forward by one character
                 if self.last_end < self.haystack.len() {
                     let next_char_boundary = self.haystack[self.last_end..]
                         .char_indices()
@@ -123,9 +111,6 @@ impl<'r, 'h> Iterator for CaptureMatches<'r, 'h> {
     }
 }
 
-/// An iterator over substrings of a haystack delimited by regex matches.
-///
-/// This struct is created by the [`Regex::split`] method.
 pub struct Split<'r, 'h> {
     finder: Matches<'r, 'h>,
     haystack: &'h str,
@@ -166,9 +151,6 @@ impl<'r, 'h> Iterator for Split<'r, 'h> {
     }
 }
 
-/// An iterator over at most N substrings of a haystack delimited by regex matches.
-///
-/// This struct is created by the [`Regex::splitn`] method.
 pub struct SplitN<'r, 'h> {
     split: Split<'r, 'h>,
     limit: usize,
@@ -196,7 +178,6 @@ impl<'r, 'h> Iterator for SplitN<'r, 'h> {
         self.count += 1;
 
         if self.count == self.limit {
-            // Return the rest of the string
             if self.split.done {
                 None
             } else {

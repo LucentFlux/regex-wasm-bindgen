@@ -1,8 +1,5 @@
-//! Error types for regex compilation.
-
 use std::fmt;
 
-/// An error that occurred during parsing or compiling a regular expression.
 #[derive(Clone, Debug)]
 pub struct Error {
     kind: ErrorKind,
@@ -15,15 +12,12 @@ pub struct Error {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 enum ErrorKind {
-    /// A syntax error in the regular expression.
     Syntax,
-    /// The compiled program exceeded the size limit.
     CompiledTooBig(usize),
 }
 
 #[allow(dead_code)]
 impl Error {
-    /// Create a new syntax error.
     pub(crate) fn syntax(pattern: &str, message: String) -> Self {
         Error {
             kind: ErrorKind::Syntax,
@@ -32,7 +26,6 @@ impl Error {
         }
     }
 
-    /// Create a new "compiled too big" error.
     pub(crate) fn compiled_too_big(pattern: &str, limit: usize) -> Self {
         Error {
             kind: ErrorKind::CompiledTooBig(limit),
@@ -51,11 +44,7 @@ impl fmt::Display for Error {
                 write!(f, "regex parse error:\n    {}\n\n{}", self.pattern, self.message)
             }
             ErrorKind::CompiledTooBig(limit) => {
-                write!(
-                    f,
-                    "compiled regex exceeds size limit of {} bytes",
-                    limit
-                )
+                write!(f, "compiled regex exceeds size limit of {} bytes", limit)
             }
         }
     }
