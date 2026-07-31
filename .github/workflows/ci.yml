@@ -1,0 +1,71 @@
+name: CI
+
+on: [push, pull_request]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup component add rustfmt clippy
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets
+      - run: cargo clippy --all-targets --no-default-features
+      - run: cargo clippy --target wasm32-unknown-unknown
+      # The js-less wasm build is a deliberate compile_error! (DESIGN.md 2.2).
+      # Assert it stays one, rather than silently gaining a fallback.
+      - name: wasm32-unknown-unknown without `js` must not build
+        run: "! cargo check --target wasm32-unknown-unknown --no-default-features"
+
+  test-host:
+    # Transpiler goldens, parse agreement, the corpus's native leg.
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: [stable, "1.77"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install ${{ matrix.rust }} --profile minimal
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: cargo +${{ matrix.rust }} test --lib --test corpus --test golden --test parse_agreement --test api_parity
+
+  test-web-node:
+    # The corpus's web leg: this crate compiled to wasm, run by Node.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with: { tool: "wasm-bindgen-cli@0.2.126" }
+      - run: cargo test --target wasm32-unknown-unknown --test corpus --test api_parity
+
+  test-differential:
+    # Fixed-seed smoke batch (DESIGN.md 9.4). The nightly workflow runs the
+    # long batch.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: cargo test --release --test differential -- --seed-batch smoke
+
+  size-report:
+    # Non-blocking: posts a table to the job summary. Binary size is the reason
+    # this crate exists, so it is measured rather than assumed (DESIGN.md 10).
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with: { tool: "wasm-bindgen-cli@0.2.126,wasm-opt" }
+      - run: ./ci/size-report.sh

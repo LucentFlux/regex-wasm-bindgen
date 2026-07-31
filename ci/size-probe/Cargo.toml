@@ -1,0 +1,33 @@
+# Size probe: the same program, built once against this crate's web backend and
+# once against upstream `regex`, so `ci/size-report.sh` can diff the `.wasm`.
+#
+# Its own workspace root, so it never joins the parent package's build.
+[workspace]
+
+[package]
+name = "size-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+default = ["web"]
+web = ["dep:regex-wasm-bindgen"]
+upstream = ["dep:regex"]
+# No regex engine at all: the floor that `std` and the probe itself cost, so the
+# other two numbers can be reported as *added* bytes.
+baseline = []
+
+[dependencies]
+regex-wasm-bindgen = { path = "../..", optional = true }
+regex = { version = "~1.11", optional = true }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

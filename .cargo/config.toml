@@ -1,0 +1,3 @@
+# Run wasm tests under Node via wasm-bindgen-test-runner (DESIGN.md 9.3).
+[target.wasm32-unknown-unknown]
+runner = "wasm-bindgen-test-runner"

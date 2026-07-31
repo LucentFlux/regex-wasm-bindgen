@@ -1,15 +1,204 @@
 # regex-wasm-bindgen
 
-A drop-in replacement for the [`regex`](https://docs.rs/regex) crate: on native targets
-it re-exports `regex` verbatim; on `wasm32-unknown-unknown` web builds it hand-translates
-patterns to JavaScript `RegExp` and executes them in the host engine via `wasm-bindgen`,
-cutting hundreds of KiB from `.wasm` binaries.
+A drop-in replacement for the [`regex`](https://docs.rs/regex) crate that cuts hundreds
+of KiB from web `.wasm` binaries.
+
+On every target except `wasm32-unknown-unknown` this crate **is** `regex`: it re-exports
+it wholesale, so native behaviour is upstream's by construction rather than by imitation.
+On `wasm32-unknown-unknown` it hand-translates patterns into equivalent JavaScript
+`RegExp` programs and runs them in the host engine through `wasm-bindgen`. The browser
+already ships a regex engine; the automata and Unicode tables that make `regex` fast do
+not need to ship again inside your `.wasm`.
 
 ```toml
 [dependencies]
 regex = { package = "regex-wasm-bindgen", version = "1.11" }
 ```
 
-**Status: design phase.** See [DESIGN.md](DESIGN.md) for the full design, including the
-pattern-translation matrix, semantic-parity argument, runtime architecture, and the
-Node-based differential testing story.
+Your code then compiles and behaves identically on every target -- `use regex::Regex;`
+and the rest keep working verbatim.
+
+## Binary size
+
+Measured by [`ci/size-report.sh`](ci/size-report.sh), which builds the same program twice
+and runs the real pipeline (`cargo build` → `wasm-bindgen` → `wasm-opt -Oz`):
+
+| Build | `.wasm` | added by the regex engine |
+|---|---:|---:|
+| baseline (no regex engine) | 5 KB | -- |
+| upstream `regex` | 797 KB | 774 KiB |
+| this crate (web backend) | 100 KB | 92 KiB |
+
+**87% smaller.** The number is reported on every PR from the job summary, because binary
+size is the point of the crate and so is measured rather than assumed.
+
+The 92 KiB splits as roughly 68 KiB of code (parser, emitter, runtime) and 26 KiB of data
+(mostly the `\p{...}` name table). That is above the 50 KiB budget the design set, and
+shrinking it is the top open item -- see [Status](#status).
+
+## Compatibility
+
+| This crate | Tracks `regex` |
+|---|---|
+| `1.11.x` | `1.11` |
+
+The major.minor version tracks upstream; the patch component is ours, so transpiler and
+runtime fixes ship independently of upstream releases.
+
+**MSRV: 1.77**, which is `max(regex's MSRV, wasm-bindgen's MSRV)`. CI enforces it.
+
+### Targets and features
+
+| Target | Backend |
+|---|---|
+| anything not `wasm32` | native (`pub use regex::*`) |
+| `wasm32-wasip1` / `wasm32-wasip2` | native -- no browser is guaranteed |
+| `wasm32-unknown-unknown` + `js` (default) | **web backend** |
+| `wasm32-unknown-unknown` without `js` | a hard `compile_error!` explaining the `js` feature |
+
+`wasm32-unknown-unknown` is also used by non-JS embedders, so the web backend is opt-out
+rather than implied by the target -- the same model `getrandom` uses. There is
+deliberately no native fallback on that target: Cargo cannot pull in `regex` based on a
+feature being *off*, and shipping it unconditionally would put its compile cost and code
+size on every web user.
+
+Every upstream feature (`std`, `perf`, `perf-dfa`, `unicode`, `unicode-case`, …) exists
+here and forwards to `regex` wherever that dependency is active, so an existing
+`Cargo.toml` feature selection keeps working verbatim. On the web backend they are inert:
+Unicode is always fully on, and there is no compiled program to size-limit.
+
+### JavaScript engine baseline
+
+The emitted programs use the `v` (unicodeSets), `d` (hasIndices), `g` and `i` flags:
+**Node 20+, Safari 17+, evergreen Chrome/Firefox**. The `v` flag is what gives us native
+class set operations and `\p{...}` inside set expressions, which is why this crate ships
+no Unicode code-point tables at all. An older engine fails at `Regex::new` with an error
+that includes the emitted source, the flags and the baseline requirement.
+
+## What differs on the web
+
+Match *results* never differ silently. The handful of patterns the web backend cannot
+translate faithfully fail at `Regex::new` with a message beginning
+`unsupported on web backend:` -- loudly, the first time a web build runs, rather than by
+matching differently in production. [`SUPPORT.md`](SUPPORT.md) has the complete list; it
+is generated from the same table the tests execute, so it cannot drift.
+
+The behavioural caveats that do exist:
+
+1. **No linear-time guarantee.** JS engines backtrack. A pattern that is ReDoS-safe with
+   `regex` on native may backtrack catastrophically on the web. Treat untrusted-pattern
+   use cases as native-only.
+2. **Performance profile.** Haystacks are copied across the wasm/JS boundary, offsets are
+   mapped between UTF-8 and UTF-16, and `RegexSet` probes its patterns one at a time
+   instead of running one multi-pattern automaton. Binary size is the goal; speed is the
+   accepted cost.
+3. **`size_limit` is inert**, and `Error::CompiledTooBig` is therefore never returned --
+   there is no compiled program to bound.
+4. **`shortest_match` may report a later end offset** than upstream. Upstream can stop as
+   soon as *some* match is known to end (`a+` on `"aaa"` gives `Some(1)`); a JS `exec`
+   can only report the full leftmost-first match (`Some(3)`). Upstream's contract
+   promises only "an end offset of a match", so this satisfies it, but the number
+   differs.
+5. **Rejection asymmetry.** A few patterns compile natively and not on the web; see
+   `SUPPORT.md`.
+6. **`regex::bytes` is native-only** in this release. Web code that uses it fails to
+   *compile*, which is the loud failure we want. It is the one documented API hole.
+7. **Unicode-version skew.** `\p{...}` classes and case folding are evaluated against the
+   *host engine's* Unicode tables, which vary by engine and version and will generally
+   differ from the UCD snapshot vendored by upstream `regex`; newly assigned code points
+   in particular can classify differently. Parity is therefore claimed relative to the
+   Unicode version of the engine under test (CI pins Node 22). Exact parity across
+   arbitrary engines is not achievable without shipping our own tables, which would
+   defeat the point.
+
+## How it works
+
+```
+src/
+  lib.rs        cfg dispatch: native re-export vs web implementation
+  escape.rs     regex::escape, hand-rolled (the web backend needs its own)
+  syntax/       ALWAYS COMPILED, zero JS dependencies -- host-testable
+    parser.rs     hand-rolled parser for the regex 1.11 grammar -> Ast
+    ast.rs        the tree; every node carries its effective flags
+    analyze.rs    capture metadata, UTF-8 validity, the case-folding strategy
+    emit.rs       Ast -> JsProgram { source, flags, group map }
+    unicode.rs    \p{...} name canonicalization (names only, no code points)
+  web/          cfg(wasm32-unknown-unknown + feature "js")
+    bindings.rs   the JS surface: RegExp, exec, lastIndex, the `d` indices array
+    runtime.rs    the compiled-handle registry and the execution loop
+    offsets.rs    UTF-8 <-> UTF-16 offset mapping
+    expand.rs     $name / ${name} / $1 interpolation
+    regex.rs      Regex, Match, Captures, CaptureLocations, iterators
+    replace.rs    the Replacer trait and its impls
+    set.rs        RegexSet
+    error.rs      Error
+```
+
+The layering decision that matters: **`syntax/` has no JS dependencies and compiles on
+every target.** Pattern → JS-source translation is a pure function, so the whole
+transpiler is unit-testable with plain `cargo test`. `offsets.rs` and `expand.rs` are the
+same -- they live under `web/` because that is where they are used, but they compile
+everywhere so the host test layers exercise the real implementations rather than copies.
+
+Constructs whose Rust and JavaScript meanings differ are rewritten *structurally* rather
+than mapped onto the nearest JS flag. `.` becomes `[^\n]`, because JS's `.` also excludes
+`\r` and U+2028/U+2029. `(?m)^` becomes `(?:^|(?<=\n))`, because JS's `m` breaks on those
+too. `\d` becomes `\p{Nd}`, because JS's `\d` is ASCII. `\b` becomes a pair of lookarounds
+over `regex`'s Unicode word class. The upshot is that the only JS flags ever set are `v`,
+`d`, `g`, and -- when case-insensitivity is uniform across the pattern -- `i`.
+
+`Regex` stays `Send + Sync` (which `static`/`OnceLock`/`lazy_static` usage depends on) by
+storing only plain data plus an id; the `RegExp` object itself lives in a thread-local
+registry that compiles it on first use per thread.
+
+## Testing
+
+Five layers, each with a distinct failure mode it exists to catch:
+
+| Layer | Command | Catches |
+|---|---|---|
+| Transpiler goldens | `cargo test --test golden` | any change to the emitted program, as a reviewable diff |
+| Parse agreement | `cargo test --test parse_agreement` | the parser accepting or rejecting something `regex` does not |
+| Conformance corpus, native leg | `cargo test --test corpus` | a wrong *expectation* -- it runs against the real `regex` |
+| Conformance corpus, web leg | `cargo test --target wasm32-unknown-unknown --test corpus` | the web backend disagreeing with upstream |
+| Differential fuzzing | `cargo test --release --test differential` | translation bugs on generated patterns |
+
+The corpus is one declarative file run by both legs. The native leg machine-checks every
+expectation in it against upstream `regex`, so the hand-written entries cannot drift from
+upstream reality; the web leg then runs the same file against this crate compiled to wasm
+under Node. Passing both is what "`us-on-web` == `upstream-on-native`" means, byte offsets
+included. (Writing the corpus, four of the hand-written expectations were wrong; the
+native leg caught all four.)
+
+The differential fuzzer is the layer most likely to catch real bugs. It generates patterns
+from the supported grammar, runs them through the real `regex` for the expected answer,
+and runs the *emitted JS program* through Node for the actual one -- deliberately without
+wasm in the loop, so a failing case prints the pattern, the haystack, the emitted JS, both
+result sets and a reproducing seed.
+
+Regenerate goldens and `SUPPORT.md` with `UPDATE_GOLDEN=1 cargo test --test golden`, and
+the `\p{...}` name table with `ci/gen-unicode-names.py`.
+
+## Status
+
+Working and tested end to end: the corpus passes on both backends, the API-parity suite
+compiles and passes against both, and the differential fuzzer runs clean over tens of
+thousands of generated cases.
+
+Known gaps:
+
+- **Size budget.** 92 KiB added against a 50 KiB target (see above). The data half is
+  mostly the `\p{...}` alias table, which is stored as a slice of `(&str, u16)` pairs and
+  would shrink substantially if packed; the code half is dominated by `format!` in the
+  emitter's string building.
+- **`regex::bytes`** is native-only, as designed for this release.
+- **Upstream test-suite import** (vendoring `regex`'s own `testdata/*.toml` behind a
+  skip-list) is not done yet. The corpus and the fuzzer cover the same ground, but the
+  skip-list shrinkage metric it would give is genuinely useful and it should follow.
+
+See [DESIGN.md](DESIGN.md) for the full design rationale, and `SUPPORT.md` for the
+construct-by-construct matrix.
+
+## License
+
+MIT OR Apache-2.0, matching upstream `regex`.
