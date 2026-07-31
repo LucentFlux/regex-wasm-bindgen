@@ -74,15 +74,21 @@ also used by non-JS embedders:
 | Anything not `wasm32` | native (`pub use regex::*`) |
 | `wasm32-wasip1` / `wasip2` | native — no browser is guaranteed |
 | `wasm32-unknown-unknown` + `js` (default) | **web backend** |
-| `wasm32-unknown-unknown`, `default-features = false` | native |
+| `wasm32-unknown-unknown` without `js` | **hard `compile_error!`** with a message explaining the `js` feature — the `getrandom` model. There is no native fallback on this target: Cargo cannot conditionally include `regex` based on a feature being *off*, and unconditionally shipping it to wasm just to cover this config would impose its compile cost on every web user |
 
 ```toml
 [features]
 default = ["js", "std", "perf", "unicode"]
+# Enables the web backend on wasm32-unknown-unknown; see the table above for
+# what happens without it on that target.
 js = ["dep:wasm-bindgen", "dep:js-sys"]
-# upstream passthrough features, forwarded to `regex` on native, no-ops on web
-# (unicode is always fully on in the web backend):
-std = [] perf = [] unicode = [] logging = []   # plus all upstream sub-features
+# Upstream passthrough features: forwarded to `regex` where that dependency is
+# active (all native targets); no-ops on web (unicode is always fully on there).
+std = ["regex/std"]
+perf = ["regex/perf"]
+unicode = ["regex/unicode"]
+logging = ["regex/logging"]
+# ...plus every upstream sub-feature (perf-dfa, unicode-case, ...), same shape.
 ```
 
 Every upstream feature (`perf-dfa`, `unicode-case`, …) exists here and forwards to
@@ -97,8 +103,10 @@ wasm-bindgen = { version = "0.2", optional = true }
 js-sys = { version = "0.3", optional = true }
 ```
 
-(If Cargo's optional-target-dep + feature interaction proves awkward in practice, the
-fallback is an always-on target dep plus a `--cfg` escape hatch; to be settled in M1.)
+(The `regex/std`-style forwarding entries reference the target-specific dependency and
+apply only where it is active; if a Cargo edge case makes this awkward in practice, the
+fallback is making `regex` optional on native and using `regex?/std` syntax — either
+way the behavior table above is the contract, to be locked in by M1's CI.)
 
 MSRV: `max(regex MSRV, wasm-bindgen MSRV)`, CI-enforced, documented in the README.
 
@@ -271,8 +279,8 @@ definition).
 | `(?P<name>...)` / `(?<name>...)` | ⇒ emitted as a **plain numbered group**; the name→index map lives Rust-side (§7.3). This sidesteps JS identifier restrictions (Rust allows `.`, `[`, `]` in names) and duplicate-name rules entirely. Rust-side validation (name syntax, duplicates) mirrors upstream |
 | `(?:...)` | ⇒ `(?:...)` |
 | `(?flags)`, `(?flags:...)` for `m s U x R` | ⇒ resolved in the parser; each AST node carries effective flags and is emitted per the rows above (`x` never reaches the emitter; `U` flips the lazy suffix on quantifiers in scope; `s`/`m`/`R` select the dot/anchor rewrites) |
-| `(?i)` / `(?i:...)` / `(?-i)` — **uniform** over the whole pattern | ⇒ JS `i` flag |
-| `(?i:...)` — **mixed** casing scopes | ⇒ ASCII letters expanded per-char to `[Aa]`-style classes; patterns where a case-insensitive scope covers non-ASCII cased characters or classes are **rejected** (§5.5) |
+| `(?i)` / `(?i:...)` / `(?-i)` — **uniform** over the whole pattern **and Unicode-mode** | ⇒ JS `i` flag |
+| `(?i:...)` — mixed casing scopes, or `i` inside `(?-u)` | ⇒ per-character class expansion per §5.4 (`[Aa]`-style; ASCII-only folds in `(?-u)` scopes; `k`/`s` Unicode fold classes in Unicode-mode scopes); Unicode-mode `i` scopes covering non-ASCII cased characters or classes are **rejected** (§5.5) |
 | `(?u)` / `(?-u)` scopes | ⇒ resolved in parser; ASCII-mode rows above apply within `(?-u)` scope. (In Unicode `Regex`, upstream already rejects `(?-u)` uses that could match invalid UTF-8; we mirror that validation) |
 | `.` (default) | ⇒ `[^\n]` — exact Rust semantics; JS un-flagged `.` also excludes `\r`, U+2028, U+2029, so JS `.` is never emitted |
 | `(?s).` | ⇒ `[\0-\u{10FFFF}]` |
@@ -297,16 +305,38 @@ differential fuzzer (§9.4) exists to attack.
 
 ### 5.4 Case-insensitivity strategy
 
-1. Parser resolves flag scopes → every literal/class node knows if it is case-insensitive.
-2. If **no** node is `i`, emit plainly, no `i` flag.
-3. If **all** case-relevant nodes are `i`, emit plainly with the JS `i` flag (Unicode
-   simple case folding — same folding as Rust).
-4. Mixed scopes: ASCII-cased content in `i` scopes is expanded per-character
-   (`(?i:abc)` → `[Aa][Bb][Cc]`); anything in an `i` scope containing non-ASCII cased
-   characters, ranges over cased characters, or `\p` classes is **rejected** — doing this
-   faithfully requires shipping Unicode case-folding tables, which fights the crate's
-   reason to exist. Revisit in v1.x with a compact fold table or the JS pattern-modifiers
-   proposal `(?i:...)` once Safari ships it (§13).
+1. Parser resolves flag scopes → every literal/class node knows its effective `i` **and
+   `u`** flags. Both matter: Rust's folding is Unicode simple folding in Unicode mode but
+   ASCII-only inside `(?-u)` scopes.
+2. If **no** node is `i`: emit plainly, no `i` flag.
+3. **Uniform fast path**: if all case-relevant nodes are `i` *and in Unicode mode*, emit
+   the JS `i` flag (under `v`, JS applies Unicode simple case folding — the same folding
+   Rust uses in Unicode mode). The Unicode-mode requirement is essential: the JS `i`
+   flag cannot express ASCII-only folding (`/k/iv` matches U+212A KELVIN SIGN, while
+   Rust's `(?i-u)k` matches only `k`/`K`), so `i` content inside `(?-u)` scopes never
+   rides the flag.
+4. **`i` ∧ `(?-u)` content** — including the common
+   `RegexBuilder::case_insensitive(true).unicode(false)` configuration — is expanded
+   per character into `[Kk]`-style classes. ASCII folding is closed over ASCII, so this
+   expansion is exactly correct with no special cases.
+5. **Mixed scopes, Unicode-mode `i` over ASCII-cased content**: per-character expansion
+   with the two Unicode fold special cases included — `k`/`K` expand to `[kK\u{212A}]`
+   (KELVIN SIGN) and `s`/`S` to `[sS\u{17F}]` (LATIN SMALL LETTER LONG S) — because
+   Unicode simple folding puts those code points in the same fold classes and a bare
+   `[Kk]` expansion would silently under-match relative to Rust.
+6. Unicode-mode `i` scopes containing non-ASCII cased characters, ranges over cased
+   characters, or `\p` classes are **rejected** — doing this faithfully requires
+   shipping Unicode case-folding tables, which fights the crate's reason to exist.
+   Revisit in v1.x with a compact fold table or the JS pattern-modifiers proposal
+   `(?i:...)` once Safari ships it (§13).
+
+When the uniform `i` flag is emitted, JS also folds the *synthesized* classes — the `W`
+class inside the `\b` lookaround rewrites and the `\p{...}` perl-class expansions —
+whereas Rust defines `\b` as unaffected by `(?i)`. This is sound only because those
+classes are closed under Unicode simple case folding (folding a code point never moves
+it across the word/non-word or White_Space/Nd boundaries); the conformance corpus pins
+the assumption with `(?i)…\b…` entries near cased non-ASCII text (including `K` U+212A
+and `ſ` U+017F).
 
 ### 5.5 Rejected constructs (web backend returns `Error`)
 
@@ -335,9 +365,12 @@ tables the test suite consumes, so docs and tests cannot drift).
 
 Via `js-sys`: `RegExp` (construct, `exec`, `last_index`/`set_last_index`, `source`,
 `flags`), the `exec` result array (`Array`, element access, `index` property), and the
-`d`-flag `indices` array. One or two tiny `#[wasm_bindgen(inline_js)]`-free extern
-shims may be added where `js-sys`'s typed API is awkward (e.g. reading
-`match.indices[i]` pairs in one call); anything we add stays inside `web/bindings.rs`.
+`d`-flag `indices` array. Where `js-sys`'s typed API is awkward (notably the `indices`
+structure), access goes through `js_sys::Reflect`; if profiling shows boundary
+chattiness, a small `#[wasm_bindgen(inline_js = ...)]` helper (e.g. flattening a
+match's index pairs into a single `Int32Array`) is an acceptable escalation — a plain
+extern shim can only bind existing globals, so a "pairs in one call" helper genuinely
+requires `inline_js`. Anything we add stays inside `web/bindings.rs`.
 
 Strings cross the boundary as `JsString` copies (UTF-8 → UTF-16). Single-shot calls
 (`is_match`, `find`, `captures`) copy the haystack once. Iterators copy once at iterator
@@ -413,9 +446,14 @@ usage is ubiquitous. A cached `JsValue` is neither. Design:
   so this is one lazy compile per `Regex` in practice; if a future build enables wasm
   threads, the design remains sound (per-thread recompile, no UB) instead of becoming
   undefined behavior. Registry entries are dropped when the last `Arc<CompileToken>`
-  drops (the token's `Drop` enqueues the ID for removal via a thread-local tombstone
-  list, swept on next registry access — `Drop` may run on a thread without the entry;
-  sweeping handles that).
+  drops. Liveness tracking must work cross-thread — `Drop` may run on a different
+  thread than the one(s) holding a compiled entry, so any thread-local tombstone
+  scheme leaks. Instead each registry entry stores a `Weak<CompileToken>` alongside
+  the `RegExp`; a thread's registry opportunistically sweeps its own map (on insert,
+  or every N accesses) and evicts entries whose `Weak` is dead. No cross-thread
+  signaling is needed at all, eviction is at worst deferred to the owning thread's
+  next sweep, and on today's single-threaded wasm this degenerates to the trivial
+  case.
 - `Regex::new` performs **parse + translate eagerly** (so errors surface at `new`, per
   the fidelity policy) and also eagerly constructs the `RegExp` once on the calling
   thread — catching engine-level `SyntaxError` (e.g. below-baseline engine) at `new`
@@ -471,6 +509,13 @@ Collected in one README section; each is loud, none is silent-divergence in matc
 4. **`shortest_match` end offset** may exceed upstream's (§6.3).
 5. **Rejection asymmetry**: a few patterns compile native-only (§5.5).
 6. **`regex::bytes` absent** on web until v2.
+7. **Unicode-version skew**: `\p{...}` classes and case folding are evaluated against
+   the *host engine's* Unicode tables, which vary by engine and version and will
+   generally differ from the UCD snapshot vendored by the pinned upstream `regex` —
+   newly assigned code points in particular can classify differently. Goal 2's parity
+   claim is therefore relative to the Unicode version of the engine under test (CI
+   pins Node 22, §9.6); exact parity across arbitrary engines is not achievable
+   without shipping our own tables, which would defeat the crate's purpose.
 
 ---
 
@@ -492,12 +537,20 @@ A single declarative corpus (`tests/corpus/*.toml`) of
 `(pattern, builder-options, haystack, expected: matches/spans/captures/split/replace)`
 entries, hand-curated around every subtlety this document names: empty-match iteration,
 `(?m)`/CRLF anchors, `\b` near non-ASCII, `*_at` context, class set algebra, offset
-correctness on multi-byte/astral text, replacement expansion syntax…
+correctness on multi-byte/astral text, replacement expansion syntax, and the full
+case-folding matrix of §5.4 — uniform vs scoped `(?i)`, `(?i-u)` ASCII-only folding,
+haystacks containing `k`/`s`/`K` (U+212A)/`ſ` (U+017F), and `(?i)` interaction with
+`\b`.
 
 The native leg runs the corpus against the **real `regex` crate** (a dev-dependency) —
 validating the *corpus itself*: every `expected` value is machine-checked against
 upstream, so our expectations can never drift from upstream reality. Corpus entries are
 therefore hand-written but upstream-verified.
+
+The native leg additionally asserts the hand-rolled `escape` (§4) is byte-identical to
+`regex::escape` over all of ASCII plus a Unicode sample set — `escape` output is
+observable as a string, and native re-exports upstream's implementation while web uses
+ours, so the drop-in claim requires exact agreement.
 
 ### 9.3 Conformance corpus — web leg (Node, `wasm-bindgen-test`)
 
@@ -510,9 +563,10 @@ corpus entry, byte offsets included.
 ### 9.4 Differential fuzzing (host + Node subprocess)
 
 The layer most likely to catch real transpiler bugs. A seeded, hand-rolled generator
-(dev-only) produces random ASTs from the **supported** grammar, renders them to Rust
-pattern strings, and generates adversarial haystacks (boundary chars, astral plane,
-`\r\n`, empties, near-miss prefixes). For each case:
+(dev-only) produces random ASTs from the **supported** grammar — including `(?i:...)`
+and `(?-u:...)` scope productions — renders them to Rust pattern strings, and generates
+adversarial haystacks (boundary chars, astral plane, `\r\n`, empties, near-miss
+prefixes, and fold-sensitive characters like `K` U+212A and `ſ` U+017F). For each case:
 
 - **expected**: run through real `regex` on the host;
 - **actual**: transpile via `__internal::transpile`, then execute the emitted JS program
@@ -523,10 +577,15 @@ pattern strings, and generates adversarial haystacks (boundary chars, astral pla
 
 This deliberately tests **translation semantics without wasm in the loop** (fast,
 debuggable — a failing case prints pattern, haystack, emitted JS, both result sets, and
-the reproducing seed). The wasm-bindgen glue is covered by 9.3; between them every layer
-of the stack is differentially exercised. CI runs a fixed-seed smoke batch per PR
-(~10⁴ cases) and a scheduled nightly long run (~10⁶) whose failing seeds upload as
-artifacts and become permanent corpus entries.
+the reproducing seed). The shim does re-implement the §6.3 execution algorithm, so a
+bug shared by the spec and the shim would pass it silently; to close that loop, the
+nightly run also routes a **sample of generated cases through the real wasm build** —
+written out as a fixture consumed by a `wasm-bindgen-test` target on Node, asserting
+the crate's actual public-API output against native `regex` end-to-end. CI runs a
+fixed-seed smoke batch per PR (~10⁴ cases) and a scheduled nightly long run (~10⁶)
+whose failing seeds upload as artifacts and become permanent corpus entries. Per §8
+caveat 7, all differential parity claims are relative to the pinned CI engine's
+Unicode version.
 
 `shortest_match` is excluded (§6.3); everything else — `is_match`, `find`, `find_iter`,
 `captures(_iter)` with all group spans, `split`, `replace_all` — is compared exactly.
@@ -555,7 +614,10 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
       - run: cargo clippy --target wasm32-unknown-unknown -- -D warnings
+      # js-less wasm is a deliberate compile_error! (§2.2) — assert it stays one:
+      - run: "! cargo check --target wasm32-unknown-unknown --no-default-features"
 
   test-host:                     # layers 9.1, 9.2, native leg of 9.5
     strategy:
@@ -655,13 +717,12 @@ third.
 
 ## 13. Open questions (tracked as issues at repo creation)
 
-1. Cargo optional-target-dep ergonomics for the `js` feature (§2.2 fallback decision).
-2. `shortest_match` divergence (§6.3): accept documented divergence vs. emit a second
+1. `shortest_match` divergence (§6.3): accept documented divergence vs. emit a second
    lazified program — measure whether any real-world crater-style usage depends on the
    exact offset.
-3. Adopt JS pattern modifiers `(?i:...)` (shipping in V8; not yet Safari) to lift the
+2. Adopt JS pattern modifiers `(?i:...)` (shipping in V8; not yet Safari) to lift the
    §5.4 rejection once the baseline allows.
-4. Headless-browser CI job: add if any Node-vs-browser `RegExp` divergence is ever
+3. Headless-browser CI job: add if any Node-vs-browser `RegExp` divergence is ever
    reported.
-5. Whether to publish the pure `syntax/` transpiler as its own internal crate for reuse
+4. Whether to publish the pure `syntax/` transpiler as its own internal crate for reuse
    (e.g. by non-wasm-bindgen JS toolchains).
