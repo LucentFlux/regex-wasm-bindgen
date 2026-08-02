@@ -11,7 +11,12 @@ set -euo pipefail
 cd "$(dirname "$0")/size-probe"
 
 TARGET=wasm32-unknown-unknown
+# The design's target. Advisory: being over it is a review conversation.
 BUDGET_KIB=50
+# A hard ceiling above today's figure. This one fails the job, so the number can
+# only ever move down -- otherwise "over budget, non-blocking" quietly becomes a
+# licence to grow.
+CEILING_KIB=120
 
 # Models the pipeline a user actually ships: cargo build, then `wasm-bindgen`
 # (which strips its own linking metadata -- worth ~170 KiB of custom sections
@@ -68,6 +73,7 @@ upstream_added=$((upstream - base))
 saved=$((upstream - web))
 pct=$((saved * 100 / upstream))
 budget=$((BUDGET_KIB * 1024))
+ceiling=$((CEILING_KIB * 1024))
 
 summary() {
     echo "### wasm size report"
@@ -89,10 +95,17 @@ summary() {
     echo "Split: $(sections /tmp/probe-web.wasm)"
     echo
     echo "The budget covers parser + emitter + runtime + the \`\p\` name table"
-    echo "(DESIGN.md 10). It is a review gate, not a hard CI failure."
+    echo "(DESIGN.md 10). The ${CEILING_KIB} KiB ceiling below it is what actually fails CI."
 }
 
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     summary >> "$GITHUB_STEP_SUMMARY"
 fi
 summary
+
+if [ "$web_added" -gt "$ceiling" ]; then
+    echo >&2
+    echo >&2 "error: the web backend adds $((web_added / 1024)) KiB, over the hard ceiling of ${CEILING_KIB} KiB."
+    echo >&2 "Binary size is this crate's reason to exist; shrink it, or raise CEILING_KIB deliberately."
+    exit 1
+fi

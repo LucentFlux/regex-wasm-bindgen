@@ -162,7 +162,16 @@ impl Regex {
         haystack: &'h str,
         start: usize,
     ) -> Option<Match<'h>> {
-        let spans = self.search(haystack, start, self.ngroups())?;
+        let spans = match self.search(haystack, start, self.ngroups()) {
+            Some(spans) => spans,
+            None => {
+                // Upstream clears the slots before returning, so a caller
+                // reusing one `CaptureLocations` across searches cannot read
+                // the previous match's offsets back out of it.
+                locs.spans.iter_mut().for_each(|slot| *slot = None);
+                return None;
+            }
+        };
         let (s, e) = spans[0]?;
         locs.spans = spans;
         Some(Match::new(haystack, s, e))
@@ -612,6 +621,13 @@ impl<'r, 'h> Iterator for SplitN<'r, 'h> {
         self.limit -= 1;
         if self.limit > 0 {
             return self.splits.next();
+        }
+        // The underlying `Split` may already have yielded its final piece, in
+        // which case there is nothing left to emit. Without this, `splitn` at a
+        // limit greater than the piece count re-emits the tail (upstream avoids
+        // it with a `last = len + 1` sentinel), and `FusedIterator` is violated.
+        if self.splits.done {
+            return None;
         }
         // The last piece is everything that is left.
         let last = self.splits.last;

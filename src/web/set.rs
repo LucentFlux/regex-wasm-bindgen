@@ -98,8 +98,13 @@ impl SetMatches {
     }
 
     /// True if the pattern at `index` matched.
+    ///
+    /// # Panics
+    ///
+    /// If `index` is out of range, matching upstream -- returning `false` there
+    /// would turn a caller's off-by-one into a silently wrong answer.
     pub fn matched(&self, index: usize) -> bool {
-        self.matched.get(index).copied().unwrap_or(false)
+        self.matched[index]
     }
 
     /// The number of patterns in the originating set.

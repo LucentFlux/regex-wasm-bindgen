@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use js_sys::JsString;
 
-use crate::offsets::OffsetMap;
+use crate::offsets::{utf16_char_len_at, OffsetMap};
 use crate::syntax::GroupMap;
 use crate::web::bindings::{self, CheckedRegExp};
 use crate::web::error::Error;
@@ -47,6 +47,12 @@ struct Entry {
 }
 
 thread_local! {
+    /// A flat list, most-recently-used first. This lookup runs on every search
+    /// step of every iterator, and an iterator hits the same entry every time,
+    /// so move-to-front makes the hot path a single comparison. A `BTreeMap`
+    /// would give O(log n) for a map that holds a handful of entries, at a
+    /// measured ~7 KiB of code -- a bad trade in a crate whose reason to exist
+    /// is binary size.
     static REGISTRY: RefCell<Vec<(u64, Entry)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -58,20 +64,28 @@ pub fn with_regexp<T>(
     REGISTRY.with(|reg| {
         let mut reg = reg.borrow_mut();
         if let Some(i) = reg.iter().position(|(id, _)| *id == shared.id) {
-            return Ok(f(&reg[i].1.re));
+            if i > 0 {
+                reg.swap(0, i);
+            }
+            return Ok(f(&reg[0].1.re));
         }
         let re = compile(&shared.source, &shared.flags, &shared.pattern)?;
         // Opportunistic sweep: entries whose owner has been dropped can go.
+        // Note this only fires when a *new* pattern is compiled on this thread,
+        // so a program that compiles everything up front and later drops it
+        // never reclaims -- bounded by the number of patterns it ever built.
         reg.retain(|(_, e)| e.owner.strong_count() > 0);
-        reg.push((
-            shared.id,
-            Entry {
-                owner: Arc::downgrade(shared),
-                re,
-            },
-        ));
-        let last = reg.len() - 1;
-        Ok(f(&reg[last].1.re))
+        reg.insert(
+            0,
+            (
+                shared.id,
+                Entry {
+                    owner: Arc::downgrade(shared),
+                    re,
+                },
+            ),
+        );
+        Ok(f(&reg[0].1.re))
     })
 }
 
@@ -128,17 +142,48 @@ fn exec_at(
             at = s + 1;
             continue;
         }
-        // Group spans are not sorted, so they are resolved against a cursor
-        // that is allowed to rewind; the whole-match span keeps the shared
-        // cursor moving forward for the next iteration step.
-        let mut spans: Spans = Vec::with_capacity(ngroups);
-        let mut scratch = OffsetMap::new(map.haystack());
+        // Every offset this match mentions lies at or after the match start,
+        // and the shared cursor is already there -- so gathering the offsets,
+        // sorting them, and walking them in order resolves all of them in a
+        // single forward pass (DESIGN.md 6.2). Resolving group spans in
+        // *group* order instead would rewind the cursor whenever a later group
+        // starts earlier than an earlier one, making capture resolution
+        // O(groups x haystack) per match.
+        let mut raw: Vec<Option<(usize, usize)>> = Vec::with_capacity(ngroups);
+        let mut points: Vec<usize> = Vec::with_capacity(ngroups * 2);
         for g in 0..ngroups {
-            spans.push(
-                bindings::index_pair(&indices, g as u32)
-                    .map(|(gs, ge)| (scratch.to_utf8(gs), scratch.to_utf8(ge))),
-            );
+            let pair = bindings::index_pair(&indices, g as u32);
+            if let Some((gs, ge)) = pair {
+                points.push(gs);
+                points.push(ge);
+            }
+            raw.push(pair);
         }
+        // Insertion sort, and a linear lookup below: `points` holds at most
+        // two entries per capture group, so both beat pulling the standard
+        // sort and binary search into the binary.
+        for i in 1..points.len() {
+            let mut j = i;
+            while j > 0 && points[j - 1] > points[j] {
+                points.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        let mut resolved: Vec<usize> = Vec::with_capacity(points.len());
+        for &p in &points {
+            resolved.push(map.to_utf8(p));
+        }
+        let utf8_of = |p: usize| -> usize {
+            let i = points
+                .iter()
+                .position(|&q| q == p)
+                .expect("every offset was gathered above");
+            resolved[i]
+        };
+        let spans: Spans = raw
+            .into_iter()
+            .map(|pair| pair.map(|(gs, ge)| (utf8_of(gs), utf8_of(ge))))
+            .collect();
         return Some((s, e, spans));
     }
 }
@@ -185,7 +230,7 @@ impl<'h> Searcher<'h> {
         }
         let (mut s, mut e, mut spans) = self.step(re, self.start)?;
         if s == e && self.last_end == Some(e) {
-            let step = char_len_utf16(self.map.haystack(), &mut self.map, s);
+            let step = utf16_char_len_at(self.map.haystack(), s);
             let (s2, e2, spans2) = self.step(re, s + step)?;
             s = s2;
             e = e2;
@@ -212,15 +257,6 @@ impl<'h> Searcher<'h> {
             }
             Some(found) => Some(found),
         }
-    }
-}
-
-/// UTF-16 length of the character starting at `utf16` (1, or 2 for astral).
-fn char_len_utf16(haystack: &str, map: &mut OffsetMap<'_>, utf16: usize) -> usize {
-    let byte = map.to_utf8(utf16);
-    match haystack[byte..].chars().next() {
-        Some(c) => c.len_utf16(),
-        None => 1,
     }
 }
 

@@ -130,6 +130,37 @@ fn run(case: &corpus::Case) -> Result<(), String> {
         }
     }
 
+    if let Some(spec) = case.get("splitn") {
+        let spec = spec.as_array();
+        let limit = spec[0].as_int() as usize;
+        let want: Vec<&str> = spec[1..].iter().map(|v| v.as_str()).collect();
+        let got: Vec<&str> = re.splitn(haystack, limit).collect();
+        if want != got {
+            return Err(format!("splitn({}): want {:?}, got {:?}", limit, want, got));
+        }
+        // `SplitN` is documented `FusedIterator`; a limit above the piece count
+        // used to re-emit the tail forever.
+        let mut it = re.splitn(haystack, limit);
+        let drained = it.by_ref().count();
+        assert_eq!(drained, got.len());
+        if it.next().is_some() {
+            return Err(String::from("splitn yielded a value after returning None"));
+        }
+    }
+
+    if let Some(spec) = case.get("replacen") {
+        let spec = spec.as_array();
+        let limit = spec[0].as_int() as usize;
+        let (replacement, want) = (spec[1].as_str(), spec[2].as_str());
+        let got = re.replacen(haystack, limit, replacement);
+        if got != want {
+            return Err(format!(
+                "replacen({}, {:?}): want {:?}, got {:?}",
+                limit, replacement, want, got
+            ));
+        }
+    }
+
     if let Some(spec) = case.get("replace_all") {
         let spec = spec.as_array();
         let (replacement, want) = (spec[0].as_str(), spec[1].as_str());
@@ -165,6 +196,32 @@ fn capture_locations_agree() {
         re.capture_names().collect::<Vec<_>>(),
         vec![None, Some("a"), None]
     );
+}
+
+/// A failed search must clear the capture slots rather than leave the previous
+/// match's offsets readable -- a silent wrong answer is exactly the failure mode
+/// this crate otherwise avoids.
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+fn captures_read_clears_on_miss() {
+    let re = Regex::new(r"(a)(b)?").unwrap();
+    let mut locs = re.capture_locations();
+    assert!(re.captures_read(&mut locs, "ab").is_some());
+    assert_eq!(locs.get(0), Some((0, 2)));
+    assert_eq!(locs.get(1), Some((0, 1)));
+
+    assert!(re.captures_read(&mut locs, "zzz").is_none());
+    for i in 0..locs.len() {
+        assert_eq!(locs.get(i), None, "slot {} survived a failed search", i);
+    }
+
+    // Same for the `*_at` form, whose failure path is reached by starting past
+    // the only match.
+    assert!(re.captures_read(&mut locs, "ab").is_some());
+    assert!(re.captures_read_at(&mut locs, "ab", 2).is_none());
+    for i in 0..locs.len() {
+        assert_eq!(locs.get(i), None, "slot {} survived a failed search_at", i);
+    }
 }
 
 /// `static_captures_len` follows upstream's structural rule, including the

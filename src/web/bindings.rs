@@ -27,9 +27,6 @@ extern "C" {
     #[wasm_bindgen(method, js_class = "RegExp", js_name = exec)]
     pub fn exec_str(this: &CheckedRegExp, text: &JsString) -> Option<Array>;
 
-    #[wasm_bindgen(method, getter, js_class = "RegExp", js_name = lastIndex)]
-    pub fn last_index(this: &CheckedRegExp) -> u32;
-
     #[wasm_bindgen(method, setter, js_class = "RegExp", js_name = lastIndex)]
     pub fn set_last_index(this: &CheckedRegExp, index: u32);
 }

@@ -21,7 +21,7 @@ regex = { package = "regex-wasm-bindgen", version = "1.11" }
 Match *results* never differ silently. Patterns the web backend cannot translate
 faithfully fail at `Regex::new` with an error beginning
 `unsupported on web backend:` -- see `SUPPORT.md` for the complete list, which is
-two rows long. The behavioural caveats that do exist (no linear-time guarantee,
+five rows long. The behavioural caveats that do exist (no linear-time guarantee,
 an inert `size_limit`, `shortest_match` end offsets, and Unicode-version skew
 against the host engine) are documented in the README.
 

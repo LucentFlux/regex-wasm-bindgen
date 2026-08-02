@@ -393,7 +393,9 @@ pub fn always_empty(ast: &Ast) -> bool {
         Ast::Empty | Ast::Assertion(_) => true,
         Ast::Literal(_) | Ast::Dot(_) | Ast::Class(_) => false,
         Ast::Group(ref g) => always_empty(&g.ast),
-        Ast::Repeat(ref r) => always_empty(&r.ast),
+        // A `{0}` repetition is deleted outright, so its body's width is
+        // irrelevant: `(?:a{0})*` is `(?:)*`, which is fine to quantify.
+        Ast::Repeat(ref r) => bounds(r.kind).1 == Some(0) || always_empty(&r.ast),
         Ast::Concat(ref xs) => xs.iter().all(always_empty),
         Ast::Alternate(ref xs) => xs.iter().all(always_empty),
     }
@@ -403,7 +405,9 @@ pub fn has_captures(ast: &Ast) -> bool {
     match *ast {
         Ast::Empty | Ast::Assertion(_) | Ast::Literal(_) | Ast::Dot(_) | Ast::Class(_) => false,
         Ast::Group(ref g) => matches!(g.kind, GroupKind::Capture { .. }) || has_captures(&g.ast),
-        Ast::Repeat(ref r) => has_captures(&r.ast),
+        // Captures inside a `{0}` are deleted with it, so they cannot be
+        // observed and cannot diverge.
+        Ast::Repeat(ref r) => bounds(r.kind).1 != Some(0) && has_captures(&r.ast),
         Ast::Concat(ref xs) | Ast::Alternate(ref xs) => xs.iter().any(has_captures),
     }
 }
@@ -429,7 +433,13 @@ fn collect_captures(ast: &Ast, out: &mut Vec<u32>) {
             }
             collect_captures(&g.ast, out);
         }
-        Ast::Repeat(ref r) => collect_captures(&r.ast, out),
+        // Deleted along with the `{0}`, so not a capture any alternative could
+        // leave conditionally unset.
+        Ast::Repeat(ref r) => {
+            if bounds(r.kind).1 != Some(0) {
+                collect_captures(&r.ast, out)
+            }
+        }
         Ast::Concat(ref xs) | Ast::Alternate(ref xs) => {
             for x in xs {
                 collect_captures(x, out);

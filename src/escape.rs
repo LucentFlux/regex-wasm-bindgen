@@ -2,7 +2,9 @@
 //!
 //! Native builds re-export upstream's implementation, so this only runs on the
 //! web backend -- but `escape`'s output is an observable string, so the two must
-//! agree byte for byte. `tests/escape_parity.rs` pins that.
+//! agree byte for byte. `tests/parse_agreement.rs::escape_is_byte_identical_to_upstream`
+//! pins that, and `tests/corpus.rs::escape_round_trips` checks the result on
+//! both backends.
 
 use alloc::string::String;
 

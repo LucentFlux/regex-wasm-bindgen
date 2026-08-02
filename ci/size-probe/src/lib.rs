@@ -75,14 +75,7 @@ pub unsafe extern "C" fn probe(ptr: *const u8, len: usize) -> u32 {
         score += 1;
     }
     if let Some(caps) = timestamp().captures(text) {
-        #[cfg(feature = "baseline")]
-        {
-            score += caps.name("y").map(|m| m.len() as u32).unwrap_or(0);
-        }
-        #[cfg(not(feature = "baseline"))]
-        {
-            score += caps.name("y").map(|m| m.len() as u32).unwrap_or(0);
-        }
+        score += caps.name("y").map(|m| m.len() as u32).unwrap_or(0);
     }
     score += words().find_iter(text).count() as u32;
     score += timestamp().replace_all(text, "$y/$m/$d").len() as u32;

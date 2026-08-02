@@ -283,6 +283,28 @@ fn nest_limit() {
         ..Options::default()
     };
     assert!(transpile(&shallow, &opts).is_err());
+
+    // Stacked quantifiers nest too. Beyond the acceptance divergence, an
+    // uncounted chain overflows the stack in the recursive analyze/emit/`Drop`
+    // passes instead of returning an `Error` -- which in wasm traps the module.
+    // 5000 is deliberately past the depth that used to abort the process.
+    for n in [300usize, 1000, 5000] {
+        let pattern = format!("a{}", "?".repeat(n));
+        assert_eq!(
+            RegexBuilder::new(&pattern).build().is_ok(),
+            transpile(&pattern, &Options::default()).is_ok(),
+            "nest limit disagreement for `a` followed by {} `?`s",
+            n
+        );
+    }
+    // Same for counted repetitions and for class nesting.
+    let counted = format!("a{}", "{1}".repeat(1000));
+    assert!(transpile(&counted, &Options::default()).is_err());
+    let classes = format!("{}a{}", "[".repeat(400), "]".repeat(400));
+    assert_eq!(
+        RegexBuilder::new(&classes).build().is_ok(),
+        transpile(&classes, &Options::default()).is_ok()
+    );
 }
 
 /// The hand-rolled `escape` must be byte-identical to upstream's, over all of

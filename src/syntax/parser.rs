@@ -227,7 +227,22 @@ impl<'p> Parser<'p> {
 
     // ------------------------------------------------------------ repetition
 
-    fn parse_repeat_suffix(
+    /// Stacked quantifiers (`a`, then `?`, then `?`, ...) nest just like groups
+    /// do, so each one spends a level of the nesting budget. Without this,
+    /// `a` followed by thousands of `?`s is accepted where upstream rejects it,
+    /// and the deep `Ast` chain then overflows the stack in the recursive
+    /// analyze/emit/`Drop` passes -- an unrecoverable trap in wasm, reachable
+    /// from an attacker-controlled pattern.
+    fn parse_repeat_suffix(&mut self, ast: Ast, start: usize, flags: &Flags) -> Result<Ast, Error> {
+        let base = self.depth;
+        let out = self.parse_repeat_chain(ast, start, flags);
+        // The chain ends with this atom, so release its levels before the next
+        // one: `a*b*c*` is three atoms side by side, not three levels deep.
+        self.depth = base;
+        out
+    }
+
+    fn parse_repeat_chain(
         &mut self,
         mut ast: Ast,
         start: usize,
@@ -240,11 +255,13 @@ impl<'p> Parser<'p> {
                 Some('*') => RepeatKind::ZeroOrMore,
                 Some('+') => RepeatKind::OneOrMore,
                 Some('{') => {
+                    self.enter(self.span_here())?;
                     ast = self.parse_counted_repetition(ast, flags)?;
                     continue;
                 }
                 _ => break,
             };
+            self.enter(self.span_here())?;
             self.bump();
             let greedy = self.parse_greedy(flags);
             ast = Ast::Repeat(Repeat {
@@ -646,8 +663,11 @@ impl<'p> Parser<'p> {
                     return self.err(self.span_from(start), "backreferences are not supported");
                 }
                 if c > '7' {
+                    // With octal enabled `\8`/`\9` are not backreferences --
+                    // they are simply not valid escapes, which is what upstream
+                    // reports.
                     self.bump();
-                    return self.err(self.span_from(start), "backreferences are not supported");
+                    return self.err(self.span_from(start), "unrecognized escape sequence");
                 }
                 return Ok(Prim::Literal(self.parse_octal()));
             }

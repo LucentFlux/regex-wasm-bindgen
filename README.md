@@ -27,14 +27,15 @@ and runs the real pipeline (`cargo build` → `wasm-bindgen` → `wasm-opt -Oz`)
 |---|---:|---:|
 | baseline (no regex engine) | 5 KB | -- |
 | upstream `regex` | 797 KB | 774 KiB |
-| this crate (web backend) | 100 KB | 92 KiB |
+| this crate (web backend) | 101 KB | 94 KiB |
 
 **87% smaller.** The number is reported on every PR from the job summary, because binary
 size is the point of the crate and so is measured rather than assumed.
 
-The 92 KiB splits as roughly 68 KiB of code (parser, emitter, runtime) and 26 KiB of data
+The 94 KiB splits as roughly 70 KiB of code (parser, emitter, runtime) and 27 KiB of data
 (mostly the `\p{...}` name table). That is above the 50 KiB budget the design set, and
-shrinking it is the top open item -- see [Status](#status).
+shrinking it is the top open item -- see [Status](#status). The job enforces a hard
+ceiling of 120 KiB, so the figure can only move down from here.
 
 ## Compatibility
 
@@ -187,7 +188,7 @@ thousands of generated cases.
 
 Known gaps:
 
-- **Size budget.** 92 KiB added against a 50 KiB target (see above). The data half is
+- **Size budget.** 94 KiB added against a 50 KiB target (see above). The data half is
   mostly the `\p{...}` alias table, which is stored as a slice of `(&str, u16)` pairs and
   would shrink substantially if packed; the code half is dominated by `format!` in the
   emitter's string building.

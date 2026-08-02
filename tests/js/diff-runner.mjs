@@ -7,8 +7,9 @@
 //
 // Keeping this separate from the wasm build is the point: a failing case prints
 // the pattern, the emitted JS and both result sets without a wasm toolchain in
-// the loop. The nightly job additionally routes a sample through the real wasm
-// build so a bug shared by this shim and the runtime cannot hide.
+// the loop. Because this shim re-implements the runtime's iteration loop, it
+// cannot catch a bug the two share -- the corpus web leg (tests/corpus.rs built
+// for wasm32-unknown-unknown) is what covers the real runtime.
 
 import { createInterface } from "node:readline";
 

@@ -473,6 +473,74 @@ haystack = 'abc'
 matches = [[0, 0], [1, 1], [2, 2], [3, 3]]
 split = ["", "a", "b", "c", ""]
 
+# `splitn` at a limit at or above the piece count used to re-emit the tail.
+[[test]]
+name = "splitn-limit-above-piece-count"
+pattern = ','
+haystack = 'a'
+matches = []
+split = ["a"]
+splitn = [2, "a"]
+
+[[test]]
+name = "splitn-limit-equals-piece-count-plus-one"
+pattern = ','
+haystack = 'a,b'
+matches = [[1, 2]]
+split = ["a", "b"]
+splitn = [3, "a", "b"]
+
+[[test]]
+name = "splitn-limit-below-piece-count"
+pattern = ','
+haystack = 'a,b,c'
+matches = [[1, 2], [3, 4]]
+split = ["a", "b", "c"]
+splitn = [2, "a", "b,c"]
+
+[[test]]
+name = "splitn-limit-one"
+pattern = ','
+haystack = 'a,b'
+matches = [[1, 2]]
+splitn = [1, "a,b"]
+
+[[test]]
+name = "splitn-limit-zero"
+pattern = ','
+haystack = 'a,b'
+matches = [[1, 2]]
+splitn = [0]
+
+[[test]]
+name = "replacen-limits"
+pattern = 'a'
+haystack = 'aaa'
+matches = [[0, 1], [1, 2], [2, 3]]
+replacen = [2, "X", "XXa"]
+
+[[test]]
+name = "replacen-zero-means-all"
+pattern = 'a'
+haystack = 'aaa'
+matches = [[0, 1], [1, 2], [2, 3]]
+replacen = [0, "X", "XXX"]
+
+[[test]]
+name = "replacen-above-match-count"
+pattern = 'a'
+haystack = 'aa'
+matches = [[0, 1], [1, 2]]
+replacen = [9, "X", "XX"]
+
+[[test]]
+name = "replacen-with-captures"
+pattern = '(\w)(\d)'
+haystack = 'a1 b2'
+matches = [[0, 2], [3, 5]]
+captures = [[[0, 2], [0, 1], [1, 2]], [[3, 5], [3, 4], [4, 5]]]
+replacen = [1, "$2$1", "1a b2"]
+
 [[test]]
 name = "replace-numbered"
 pattern = '(\w+) (\w+)'

@@ -7,9 +7,15 @@
 //! JS program* through Node for the actual one.
 //!
 //! Deliberately no wasm in the loop -- a failing case prints the pattern, the
-//! haystack, the emitted JS, both result sets and a reproducing seed. The
-//! nightly job routes a sample through the real wasm build as well, so a bug
-//! shared by this harness and the runtime cannot hide.
+//! haystack, the emitted JS, both result sets and a reproducing seed.
+//!
+//! The cost of that is real: this file re-derives `split`/`replace_all` from raw
+//! spans, and `diff-runner.mjs` re-implements the iteration loop, so neither
+//! exercises `web/regex.rs`. The check that does is the corpus *web* leg
+//! (`tests/corpus.rs` on `wasm32-unknown-unknown`), which drives the real
+//! `Regex` API through the real runtime -- that is where a bug shared by this
+//! harness and the runtime gets caught, and where `SplitN`'s duplicate-tail bug
+//! was caught.
 //!
 //! Runs with `harness = false` so it can take `--seed-batch`/`--cases`/`--seed`.
 
