@@ -27,14 +27,14 @@ and runs the real pipeline (`cargo build` → `wasm-bindgen` → `wasm-opt -Oz`)
 |---|---:|---:|
 | baseline (no regex engine) | 17 KB | -- |
 | upstream `regex` | 790 KB | 774 KiB |
-| this crate (web backend) | 102 KB | 83 KiB |
+| this crate (web backend) | 93 KB | 73 KiB |
 
-**87% smaller.** The number is reported on every PR from the job summary, because binary
+**88% smaller.** The number is reported on every PR from the job summary, because binary
 size is the point of the crate and so is measured rather than assumed. (The "added"
 column depends on how small the baseline build itself gets, which moves with the
 toolchain; the total is the stable figure, and it is the one CI enforces.)
 
-The engine's share splits as roughly 70 KiB of code (parser, emitter, runtime) and 27 KiB
+The engine's share splits as roughly 71 KiB of code (parser, emitter, runtime) and 17 KiB
 of data (mostly the `\p{...}` name table). That is above the 50 KiB budget the design set,
 and shrinking it is the top open item -- see [Status](#status). CI fails above a hard
 ceiling of 130 KiB total, so the figure can only move down from here.
@@ -77,6 +77,11 @@ The emitted programs use the `v` (unicodeSets), `d` (hasIndices), `g` and `i` fl
 class set operations and `\p{...}` inside set expressions, which is why this crate ships
 no Unicode code-point tables at all. An older engine fails at `Regex::new` with an error
 that includes the emitted source, the flags and the baseline requirement.
+
+`\p{...}` is emitted in the shortest spelling the standard requires engines to accept, so
+`\p{Script=Adlam}` goes out as `\p{sc=Adlm}` -- the same class, in a name table a third of
+the size. The two spellings are interchangeable to an engine, but the short one is what
+appears in error messages and in anything else that shows the emitted source.
 
 ## What differs on the web
 
@@ -201,10 +206,9 @@ fuzzer runs clean over tens of thousands of generated cases.
 
 Known gaps:
 
-- **Size budget.** 83 KiB added against a 50 KiB target (see above). The data half is
-  mostly the `\p{...}` alias table, which is stored as a slice of `(&str, u16)` pairs and
-  would shrink substantially if packed; the code half is dominated by `format!` in the
-  emitter's string building.
+- **Size budget.** 73 KiB added against a 50 KiB target (see above). The remaining gap is
+  code, not data: packing the `\p{...}` alias table took 15.4 KiB down to 5.0 KiB, and
+  what is left is dominated by `format!` in the emitter's string building.
 - **`regex::bytes`** is native-only, as designed for this release.
 - **The upstream skip-list is 126 entries long.** All of them are compile-time
   rejections of constructs the web backend deliberately refuses (see `SUPPORT.md`);
