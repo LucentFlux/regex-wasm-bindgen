@@ -9,7 +9,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::syntax::ast::*;
-use crate::syntax::error::Error;
+use crate::syntax::error::{Error, ErrorCode};
 use crate::syntax::parser::Parsed;
 
 /// How case-insensitivity is realised for this pattern.
@@ -118,8 +118,8 @@ struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
-    fn err<T>(&self, span: Span, msg: &str) -> Result<T, Error> {
-        Err(Error::syntax(self.pattern, span, msg))
+    fn err<T>(&self, span: Span, code: ErrorCode) -> Result<T, Error> {
+        Err(Error::new(self.pattern, span, code))
     }
 
     /// The `.`/`(?m)^` rewrites splice the line terminator into the emitted
@@ -151,17 +151,17 @@ impl<'a> Ctx<'a> {
                 // UTF-8. A `\xHH` byte escape above 0x7F is not -- that really is
                 // a lone byte.
                 if !lit.flags.unicode && lit.byte_escape && !lit.ch.is_ascii() {
-                    return self.err(lit.span, "pattern can match invalid UTF-8");
+                    return self.err(lit.span, ErrorCode::MatchesInvalidUtf8);
                 }
                 self.note(is_cased_char(lit.ch), &lit.flags);
             }
             Ast::Dot(ref dot) => {
                 if !dot.flags.unicode {
-                    return self.err(dot.span, "pattern can match invalid UTF-8");
+                    return self.err(dot.span, ErrorCode::MatchesInvalidUtf8);
                 }
                 if !dot.flags.dot_matches_new_line && !dot.flags.crlf {
                     if !self.opts.line_terminator.is_ascii() {
-                        return self.err(dot.span, "invalid line terminator, must be ASCII");
+                        return self.err(dot.span, ErrorCode::LineTerminatorNotAscii);
                     }
                     if self.line_terminator_is_cased() {
                         self.flag_unusable = true;
@@ -188,7 +188,7 @@ impl<'a> Ctx<'a> {
                     && !a.flags.crlf;
                 if line {
                     if !self.opts.line_terminator.is_ascii() {
-                        return self.err(a.span, "invalid line terminator, must be ASCII");
+                        return self.err(a.span, ErrorCode::LineTerminatorNotAscii);
                     }
                     if self.line_terminator_is_cased() {
                         self.flag_unusable = true;
@@ -205,7 +205,7 @@ impl<'a> Ctx<'a> {
                     // intersection could bring it back into range. So `(?-u)\D`,
                     // `(?-u)[^a]`, `(?-u)[[:^alpha:]]` and even
                     // `(?-u)[[^a]&&[b]]` are all errors.
-                    return self.err(cls.span, "pattern can match invalid UTF-8");
+                    return self.err(cls.span, ErrorCode::MatchesInvalidUtf8);
                 }
                 let cased = set_is_cased(&cls.set, &cls.flags);
                 self.note(cased, &cls.flags);
@@ -269,13 +269,7 @@ impl<'a> Ctx<'a> {
         // set this group". Bodies that set every group on every path, and
         // quantifiers that can only run once, are unaffected.
         if rmax.map_or(true, |max| max > 1) && has_conditional_capture(&r.ast) {
-            return Err(Error::unsupported(
-                self.pattern,
-                r.span,
-                "a repeated group containing a capture that some alternative \
-                 leaves unset is not supported (JavaScript clears capture \
-                 groups on every iteration)",
-            ));
+            return self.err(r.span, ErrorCode::RepeatConditionalCapture);
         }
         if !nullable(&r.ast) {
             return Ok(());
@@ -298,12 +292,7 @@ impl<'a> Ctx<'a> {
         if always_empty(&r.ast) && !has_captures(&r.ast) {
             return Ok(());
         }
-        Err(Error::unsupported(
-            self.pattern,
-            r.span,
-            "a repetition whose body can match the empty string is not supported \
-             (JavaScript abandons empty iterations instead of ending the loop)",
-        ))
+        self.err(r.span, ErrorCode::RepeatNullableBody)
     }
 
     /// `(?-u)` promises the pattern only matches ASCII, because a `Regex` (as
@@ -320,17 +309,17 @@ impl<'a> Ctx<'a> {
                     match *item {
                         ClassItem::Literal(c) => {
                             if !flags.unicode && !c.is_ascii() {
-                                return self.err(span, "Unicode not allowed here");
+                                return self.err(span, ErrorCode::UnicodeNotAllowed);
                             }
                         }
                         ClassItem::Range(lo, hi) => {
                             if !flags.unicode && (!lo.is_ascii() || !hi.is_ascii()) {
-                                return self.err(span, "Unicode not allowed here");
+                                return self.err(span, ErrorCode::UnicodeNotAllowed);
                             }
                         }
                         ClassItem::Prop(ref p) => {
                             if !flags.unicode {
-                                return self.err(p.span, "Unicode not allowed here");
+                                return self.err(p.span, ErrorCode::UnicodeNotAllowed);
                             }
                         }
                         ClassItem::Perl { .. } | ClassItem::Posix { .. } => {}

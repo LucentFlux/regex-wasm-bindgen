@@ -78,7 +78,7 @@ pub mod __internal {
     pub use crate::expand::{interpolate, no_expansion};
     pub use crate::offsets::{utf16_char_len_at, OffsetMap};
     pub use crate::syntax::{
-        transpile, CaseMode, Error, ErrorKind, Flags, GroupMap, JsProgram, Options, UCD_VERSION,
-        UNSUPPORTED_PREFIX,
+        transpile, CaseMode, Error, ErrorCode, ErrorKind, Flags, GroupMap, JsProgram, Options,
+        UCD_VERSION, UNSUPPORTED_PREFIX,
     };
 }

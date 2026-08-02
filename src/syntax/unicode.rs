@@ -43,10 +43,19 @@ use crate::syntax::ast::Prop;
 use crate::syntax::unicode_names as names;
 
 /// What a resolved `\p{...}` should turn into.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Prop` is two `&'static str`s rather than a formatted body: both halves are
+/// already in the binary (the key is a constant, the spelling comes out of the
+/// name arena), so the emitter can push them straight into its output and no
+/// `\p{...}` costs an allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resolved {
-    /// Pass through to the engine as `\p{body}` (or `\P{body}`).
-    Prop(String),
+    /// Pass through to the engine as `\p{key=spelling}`, or as `\p{spelling}`
+    /// when `key` is empty (a binary property).
+    Prop {
+        key: &'static str,
+        spelling: &'static str,
+    },
     /// `\p{Any}` -- every scalar value.
     Any,
     /// `\p{ASCII}`
@@ -60,7 +69,8 @@ pub enum ResolveError {
     /// No such property; upstream would reject the pattern too.
     NotFound,
     /// Upstream supports it, the host engine has no equivalent
-    /// (DESIGN.md 5.5). Carries a human-readable description.
+    /// (DESIGN.md 5.5). Carries the canonicalized `key=value` (or bare `value`)
+    /// the error message quotes.
     Unsupported(String),
 }
 
@@ -166,14 +176,19 @@ fn prop_key(key: &str) -> Option<PropKey> {
     }
 }
 
-/// `\p{key=value}`, built without `format!` -- this is on the hot path for
-/// nothing, but it is on the *size* path for everything.
-fn keyed(key: &str, value: &str) -> Resolved {
+fn keyed(key: &'static str, spelling: &'static str) -> Resolved {
+    Resolved::Prop { key, spelling }
+}
+
+/// `key=value`, for the two rejection messages that quote one. Built without
+/// `format!` -- this is on the hot path for nothing, but it is on the *size*
+/// path for everything.
+fn joined(key: &str, value: &str) -> String {
     let mut out = String::with_capacity(key.len() + 1 + value.len());
     out.push_str(key);
     out.push('=');
     out.push_str(value);
-    Resolved::Prop(out)
+    out
 }
 
 pub fn resolve(prop: &Prop) -> Result<Resolved, ResolveError> {
@@ -193,11 +208,7 @@ fn resolve_keyed(key: &str, value: &str) -> Result<Resolved, ResolveError> {
         },
         PropKey::Script => script(names::SCRIPT_KEY, value),
         PropKey::ScriptExtensions => script(names::SCRIPT_EXTENSIONS_KEY, value),
-        PropKey::Rejected(name) => Err(ResolveError::Unsupported(alloc::format!(
-            "Unicode property '{}={}' has no JavaScript equivalent",
-            name,
-            value
-        ))),
+        PropKey::Rejected(name) => Err(ResolveError::Unsupported(joined(name, value))),
     }
 }
 
@@ -206,7 +217,7 @@ fn general_category(value: &str) -> Option<Resolved> {
         .map(|s| keyed(names::GENERAL_CATEGORY_KEY, s))
 }
 
-fn script(key: &str, value: &str) -> Result<Resolved, ResolveError> {
+fn script(key: &'static str, value: &str) -> Result<Resolved, ResolveError> {
     lookup(names::SCRIPT, names::SCRIPT_BASE, value)
         .map(|s| keyed(key, s))
         .ok_or_else(|| rejected_or_not_found(value))
@@ -223,7 +234,7 @@ fn resolve_bare(value: &str) -> Result<Resolved, ResolveError> {
     }
     if !matches!(value, "cf" | "sc" | "lc") {
         if let Some(spelling) = lookup(names::BINARY, names::BINARY_BASE, value) {
-            return Ok(Resolved::Prop(String::from(spelling)));
+            return Ok(Resolved::Prop { key: "", spelling });
         }
     }
     match value {
@@ -240,10 +251,7 @@ fn resolve_bare(value: &str) -> Result<Resolved, ResolveError> {
 
 fn rejected_or_not_found(value: &str) -> ResolveError {
     if listed(names::REJECTED_VALUES, value) {
-        ResolveError::Unsupported(alloc::format!(
-            "Unicode property '{}' has no JavaScript equivalent",
-            value
-        ))
+        ResolveError::Unsupported(String::from(value))
     } else {
         ResolveError::NotFound
     }
@@ -262,9 +270,11 @@ mod tests {
         }
     }
 
+    /// The `\p{...}` body the emitter would write, rejoined for readability.
     fn body(key: Option<&str>, value: &str) -> String {
         match resolve(&prop(key, value)) {
-            Ok(Resolved::Prop(s)) => s,
+            Ok(Resolved::Prop { key: "", spelling }) => String::from(spelling),
+            Ok(Resolved::Prop { key, spelling }) => joined(key, spelling),
             other => panic!("{:?}", other),
         }
     }
@@ -298,7 +308,7 @@ mod tests {
         assert!(matches!(err, ResolveError::Unsupported(_)), "{:?}", err);
         let err = resolve(&prop(Some("age"), "3.2")).unwrap_err();
         match err {
-            ResolveError::Unsupported(msg) => assert!(msg.contains("'Age=3.2'"), "{}", msg),
+            ResolveError::Unsupported(body) => assert_eq!(body, "Age=3.2"),
             other => panic!("{:?}", other),
         }
     }

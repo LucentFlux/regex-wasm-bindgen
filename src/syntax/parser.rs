@@ -16,7 +16,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::syntax::ast::*;
-use crate::syntax::error::Error;
+use crate::syntax::error::{Error, ErrorCode};
 
 pub struct Parsed {
     pub ast: Ast,
@@ -139,20 +139,19 @@ impl<'p> Parser<'p> {
 
     // ---------------------------------------------------------------- errors
 
-    fn err<T>(&self, span: Span, msg: impl Into<String>) -> Result<T, Error> {
-        Err(Error::syntax(self.pattern, span, msg))
+    fn err<T>(&self, span: Span, code: ErrorCode) -> Result<T, Error> {
+        Err(Error::new(self.pattern, span, code))
     }
 
     fn enter(&mut self, span: Span) -> Result<(), Error> {
         self.depth += 1;
         if self.depth > self.opts.nest_limit {
-            return self.err(
+            return Err(Error::with_detail(
+                self.pattern,
                 span,
-                alloc::format!(
-                    "exceeded the maximum nesting depth ({})",
-                    self.opts.nest_limit
-                ),
-            );
+                ErrorCode::ExceededNestLimit,
+                self.opts.nest_limit,
+            ));
         }
         Ok(())
     }
@@ -164,7 +163,7 @@ impl<'p> Parser<'p> {
         let ast = self.parse_alternate(&mut flags)?;
         if self.peek().is_some() {
             // The only way to stop early is an unmatched `)`.
-            return self.err(self.span_here(), "unopened group");
+            return self.err(self.span_here(), ErrorCode::UnopenedGroup);
         }
         Ok(Parsed {
             ast,
@@ -198,13 +197,13 @@ impl<'p> Parser<'p> {
             match c {
                 '|' | ')' => break,
                 '*' | '+' | '?' => {
-                    return self.err(self.span_here(), "repetition operator missing expression")
+                    return self.err(self.span_here(), ErrorCode::RepetitionMissingExpression)
                 }
                 // A `{` reaching the top of this loop has nothing before it to
                 // repeat -- `parse_repeat_suffix` would have eaten it
                 // otherwise. Upstream treats that as an error rather than as a
                 // literal brace, and so does a bare `(?i){2}`.
-                '{' => return self.err(self.span_here(), "repetition operator missing expression"),
+                '{' => return self.err(self.span_here(), ErrorCode::RepetitionMissingExpression),
                 _ => {}
             }
             let start = self.offset();
@@ -292,7 +291,7 @@ impl<'p> Parser<'p> {
         let start = self.offset();
         debug_assert_eq!(self.peek(), Some('{'));
         if matches!(ast, Ast::Empty) {
-            return self.err(self.span_here(), "repetition operator missing expression");
+            return self.err(self.span_here(), ErrorCode::RepetitionMissingExpression);
         }
         self.bump();
         self.skip_space(flags);
@@ -321,7 +320,7 @@ impl<'p> Parser<'p> {
         };
         self.skip_space(flags);
         if !self.eat('}') {
-            return self.err(self.span_from(start), "unclosed counted repetition");
+            return self.err(self.span_from(start), ErrorCode::UnclosedCountedRepetition);
         }
         if let RepeatKind::Range {
             min,
@@ -329,10 +328,7 @@ impl<'p> Parser<'p> {
         } = kind
         {
             if min > max {
-                return self.err(
-                    self.span_from(start),
-                    "invalid repetition count range, the start must be <= the end",
-                );
+                return self.err(self.span_from(start), ErrorCode::RepetitionCountOutOfOrder);
             }
         }
         let greedy = self.parse_greedy(flags);
@@ -353,7 +349,9 @@ impl<'p> Parser<'p> {
                     digits.push(c);
                     self.bump();
                 }
-                None => return self.err(self.span_from(start), "unclosed counted repetition"),
+                None => {
+                    return self.err(self.span_from(start), ErrorCode::UnclosedCountedRepetition)
+                }
                 _ => break,
             }
         }
@@ -362,17 +360,14 @@ impl<'p> Parser<'p> {
         }
         match digits.parse::<u32>() {
             Ok(n) => Ok(Some(n)),
-            Err(_) => self.err(self.span_from(start), "decimal literal is too large"),
+            Err(_) => self.err(self.span_from(start), ErrorCode::DecimalTooLarge),
         }
     }
 
     fn require_decimal(&self, value: Option<u32>, start: usize) -> Result<u32, Error> {
         match value {
             Some(n) => Ok(n),
-            None => self.err(
-                self.span_from(start),
-                "repetition quantifier expects a valid decimal",
-            ),
+            None => self.err(self.span_from(start), ErrorCode::RepetitionExpectsDecimal),
         }
     }
 
@@ -489,22 +484,18 @@ impl<'p> Parser<'p> {
         }
         self.bump(); // '?'
         match self.peek() {
-            None => self.err(self.span_from(start), "unclosed group"),
-            Some('=') | Some('!') => self.err(
-                self.span_from(start),
-                "look-around, including look-ahead and look-behind, is not supported",
-            ),
+            None => self.err(self.span_from(start), ErrorCode::UnclosedGroup),
+            Some('=') | Some('!') => self.err(self.span_from(start), ErrorCode::Lookaround),
             Some('P') => {
                 self.bump();
                 if self.peek() != Some('<') {
-                    return self.err(self.span_here(), "unrecognized flag");
+                    return self.err(self.span_here(), ErrorCode::UnrecognizedFlag);
                 }
                 self.parse_named_group(outer_flags, start)
             }
-            Some('<') if matches!(self.peek_at(1), Some('=') | Some('!')) => self.err(
-                self.span_from(start),
-                "look-around, including look-ahead and look-behind, is not supported",
-            ),
+            Some('<') if matches!(self.peek_at(1), Some('=') | Some('!')) => {
+                self.err(self.span_from(start), ErrorCode::Lookaround)
+            }
             Some('<') => self.parse_named_group(outer_flags, start),
             _ => self.parse_flag_group(outer_flags, start),
         }
@@ -521,14 +512,14 @@ impl<'p> Parser<'p> {
         let mut name = String::new();
         loop {
             match self.peek() {
-                None => return self.err(self.span_from(start), "unclosed capture group name"),
+                None => return self.err(self.span_from(start), ErrorCode::UnclosedCaptureName),
                 Some('>') => {
                     self.bump();
                     break;
                 }
                 Some(c) => {
                     if !is_capture_char(c, name.is_empty()) {
-                        return self.err(self.span_here(), "invalid capture group character");
+                        return self.err(self.span_here(), ErrorCode::InvalidCaptureChar);
                     }
                     name.push(c);
                     self.bump();
@@ -538,7 +529,7 @@ impl<'p> Parser<'p> {
         if name.is_empty() {
             return self.err(
                 Span::new(name_start, self.offset()),
-                "empty capture group name",
+                ErrorCode::EmptyCaptureName,
             );
         }
         let name_span = Span::new(name_start, self.offset());
@@ -568,14 +559,14 @@ impl<'p> Parser<'p> {
         let mut negated_any = false;
         loop {
             let c = match self.peek() {
-                None => return self.err(self.span_from(start), "unclosed group"),
+                None => return self.err(self.span_from(start), ErrorCode::UnclosedGroup),
                 Some(c) => c,
             };
             match c {
                 ':' | ')' => break,
                 '-' => {
                     if negating {
-                        return self.err(self.span_here(), "unrecognized flag");
+                        return self.err(self.span_here(), ErrorCode::UnrecognizedFlag);
                     }
                     negating = true;
                     negated_any = false;
@@ -590,10 +581,10 @@ impl<'p> Parser<'p> {
                         'u' => &mut flags.unicode,
                         'x' => &mut flags.ignore_whitespace,
                         'R' => &mut flags.crlf,
-                        _ => return self.err(self.span_here(), "unrecognized flag"),
+                        _ => return self.err(self.span_here(), ErrorCode::UnrecognizedFlag),
                     };
                     if seen.contains(&c) {
-                        return self.err(self.span_here(), "duplicate flag");
+                        return self.err(self.span_here(), ErrorCode::DuplicateFlag);
                     }
                     seen.push(c);
                     *slot = !negating;
@@ -603,14 +594,14 @@ impl<'p> Parser<'p> {
             }
         }
         if negating && !negated_any {
-            return self.err(self.span_here(), "dangling flag negation operator");
+            return self.err(self.span_here(), ErrorCode::DanglingFlagNegation);
         }
         if self.eat(')') {
             if seen.is_empty() {
                 // `(?)` has nothing to say.
                 return self.err(
                     self.span_from(start),
-                    "repetition operator missing expression",
+                    ErrorCode::RepetitionMissingExpression,
                 );
             }
             *outer_flags = flags;
@@ -630,7 +621,7 @@ impl<'p> Parser<'p> {
 
     fn expect_group_close(&mut self, start: usize) -> Result<(), Error> {
         if !self.eat(')') {
-            return self.err(self.span_from(start), "unclosed group");
+            return self.err(self.span_from(start), ErrorCode::UnclosedGroup);
         }
         Ok(())
     }
@@ -638,7 +629,7 @@ impl<'p> Parser<'p> {
     fn next_capture(&mut self, name: Option<String>, span: Span) -> Result<u32, Error> {
         if let Some(ref n) = name {
             if self.capture_names.iter().flatten().any(|e| e == n) {
-                return self.err(span, "duplicate capture group name");
+                return self.err(span, ErrorCode::DuplicateCaptureName);
             }
         }
         self.capture_index += 1;
@@ -653,21 +644,21 @@ impl<'p> Parser<'p> {
         debug_assert_eq!(self.peek(), Some('\\'));
         self.bump();
         let c = match self.peek() {
-            None => return self.err(self.span_from(start), "incomplete escape sequence"),
+            None => return self.err(self.span_from(start), ErrorCode::IncompleteEscape),
             Some(c) => c,
         };
         match c {
             '0'..='9' => {
                 if !self.opts.octal {
                     self.bump();
-                    return self.err(self.span_from(start), "backreferences are not supported");
+                    return self.err(self.span_from(start), ErrorCode::Backreference);
                 }
                 if c > '7' {
                     // With octal enabled `\8`/`\9` are not backreferences --
                     // they are simply not valid escapes, which is what upstream
                     // reports.
                     self.bump();
-                    return self.err(self.span_from(start), "unrecognized escape sequence");
+                    return self.err(self.span_from(start), ErrorCode::UnrecognizedEscape);
                 }
                 return Ok(Prim::Literal(self.parse_octal()));
             }
@@ -711,7 +702,7 @@ impl<'p> Parser<'p> {
             '<' => Prim::Assertion(AssertionKind::WordStart),
             '>' => Prim::Assertion(AssertionKind::WordEnd),
             'b' => Prim::Assertion(self.parse_word_boundary(start)?),
-            _ => return self.err(self.span_from(start), "unrecognized escape sequence"),
+            _ => return self.err(self.span_from(start), ErrorCode::UnrecognizedEscape),
         })
     }
 
@@ -735,7 +726,7 @@ impl<'p> Parser<'p> {
             match self.bump() {
                 None => {
                     self.pos = brace;
-                    return self.err(self.span_from(start), "unclosed word boundary assertion");
+                    return self.err(self.span_from(start), ErrorCode::UnclosedWordBoundary);
                 }
                 Some('}') => break,
                 Some(c) => name.push(c),
@@ -746,13 +737,7 @@ impl<'p> Parser<'p> {
             "end" => AssertionKind::WordEnd,
             "start-half" => AssertionKind::WordStartHalf,
             "end-half" => AssertionKind::WordEndHalf,
-            _ => {
-                return self.err(
-                    self.span_from(start),
-                    "invalid word boundary assertion; expected one of \
-                     start, end, start-half or end-half",
-                )
-            }
+            _ => return self.err(self.span_from(start), ErrorCode::InvalidWordBoundary),
         })
     }
 
@@ -791,23 +776,21 @@ impl<'p> Parser<'p> {
             loop {
                 self.skip_space(flags);
                 match self.peek() {
-                    None => return self.err(self.span_from(start), "incomplete escape sequence"),
+                    None => return self.err(self.span_from(start), ErrorCode::IncompleteEscape),
                     Some('}') => {
                         self.bump();
                         break;
                     }
                     Some(c) => match c.to_digit(16) {
                         None => {
-                            return self.err(self.span_here(), "invalid hexadecimal digit");
+                            return self.err(self.span_here(), ErrorCode::InvalidHexDigit);
                         }
                         Some(d) => {
                             value = match value.checked_mul(16).and_then(|v| v.checked_add(d)) {
                                 Some(v) => v,
                                 None => {
-                                    return self.err(
-                                        self.span_from(start),
-                                        "hexadecimal literal is too large",
-                                    )
+                                    return self
+                                        .err(self.span_from(start), ErrorCode::HexLiteralTooLarge)
                                 }
                             };
                             any = true;
@@ -817,7 +800,7 @@ impl<'p> Parser<'p> {
                 }
             }
             if !any {
-                return self.err(self.span_from(start), "hexadecimal literal empty");
+                return self.err(self.span_from(start), ErrorCode::HexLiteralEmpty);
             }
         } else {
             byte_escape = kind == 'x';
@@ -827,9 +810,9 @@ impl<'p> Parser<'p> {
                 }
                 match self.peek().and_then(|c| c.to_digit(16)) {
                     None if self.peek().is_none() => {
-                        return self.err(self.span_from(start), "incomplete escape sequence")
+                        return self.err(self.span_from(start), ErrorCode::IncompleteEscape)
                     }
-                    None => return self.err(self.span_here(), "invalid hexadecimal digit"),
+                    None => return self.err(self.span_here(), ErrorCode::InvalidHexDigit),
                     Some(d) => {
                         value = value * 16 + d;
                         self.bump();
@@ -839,10 +822,7 @@ impl<'p> Parser<'p> {
         }
         match char::from_u32(value) {
             Some(c) => Ok((c, byte_escape)),
-            None => self.err(
-                self.span_from(start),
-                "hexadecimal escape is not a valid Unicode scalar value",
-            ),
+            None => self.err(self.span_from(start), ErrorCode::HexNotScalarValue),
         }
     }
 
@@ -851,7 +831,7 @@ impl<'p> Parser<'p> {
         self.bump();
         self.skip_space(flags);
         let (key, value, not_equal) = match self.peek() {
-            None => return self.err(self.span_from(start), "incomplete escape sequence"),
+            None => return self.err(self.span_from(start), ErrorCode::IncompleteEscape),
             Some('{') => {
                 self.bump();
                 let mut body = String::new();
@@ -859,7 +839,7 @@ impl<'p> Parser<'p> {
                     self.skip_space(flags);
                     match self.bump() {
                         None => {
-                            return self.err(self.span_from(start), "incomplete escape sequence")
+                            return self.err(self.span_from(start), ErrorCode::IncompleteEscape)
                         }
                         Some('}') => break,
                         Some(c) => body.push(c),
@@ -868,7 +848,7 @@ impl<'p> Parser<'p> {
                 split_prop_body(body)
             }
             Some('\\') => {
-                return self.err(self.span_here(), "invalid Unicode character class");
+                return self.err(self.span_here(), ErrorCode::InvalidUnicodeClass);
             }
             Some(c) => {
                 self.bump();
@@ -940,7 +920,7 @@ impl<'p> Parser<'p> {
         loop {
             self.skip_space(&flags);
             let c = match self.peek() {
-                None => return self.err(Span::new(start, start + 1), "unclosed character class"),
+                None => return self.err(Span::new(start, start + 1), ErrorCode::UnclosedClass),
                 Some(c) => c,
             };
             match c {
@@ -1030,18 +1010,10 @@ impl<'p> Parser<'p> {
             (Prim::Literal(a) | Prim::ByteLiteral(a), Prim::Literal(b) | Prim::ByteLiteral(b)) => {
                 (a, b)
             }
-            _ => {
-                return self.err(
-                    self.span_from(start),
-                    "invalid range boundary, must be a literal",
-                )
-            }
+            _ => return self.err(self.span_from(start), ErrorCode::RangeBoundaryNotLiteral),
         };
         if lo > hi {
-            return self.err(
-                self.span_from(start),
-                "invalid character class range, the start must be <= the end",
-            );
+            return self.err(self.span_from(start), ErrorCode::ClassRangeOutOfOrder);
         }
         Ok(ClassItem::Range(lo, hi))
     }
@@ -1060,15 +1032,12 @@ impl<'p> Parser<'p> {
         if self.peek() == Some('\\') {
             let prim = self.parse_escape(flags)?;
             if matches!(prim, Prim::Assertion(_)) {
-                return self.err(
-                    self.span_from(start),
-                    "invalid escape sequence in character class",
-                );
+                return self.err(self.span_from(start), ErrorCode::EscapeInClass);
             }
             return Ok(prim);
         }
         match self.bump() {
-            None => self.err(self.span_from(start), "unclosed character class"),
+            None => self.err(self.span_from(start), ErrorCode::UnclosedClass),
             Some(c) => Ok(Prim::Literal(c)),
         }
     }
