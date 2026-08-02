@@ -51,6 +51,13 @@ use_std = ["regex/use_std"]
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 regex = { version = "~1.11", default-features = false }
 
+# The vendored upstream suite (tests/upstream.rs) runs through `regex`'s own
+# test-harness crate, on both backends. `anyhow` is only there to name the
+# result types its API is written in.
+[dev-dependencies]
+regex-test = "0.1.1"
+anyhow = "1"
+
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wasm-bindgen = { version = "0.2.87", optional = true }
 js-sys = { version = "0.3.64", optional = true }

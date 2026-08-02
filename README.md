@@ -156,7 +156,7 @@ registry that compiles it on first use per thread.
 
 ## Testing
 
-Five layers, each with a distinct failure mode it exists to catch:
+Six layers, each with a distinct failure mode it exists to catch:
 
 | Layer | Command | Catches |
 |---|---|---|
@@ -164,6 +164,7 @@ Five layers, each with a distinct failure mode it exists to catch:
 | Parse agreement | `cargo test --test parse_agreement` | the parser accepting or rejecting something `regex` does not |
 | Conformance corpus, native leg | `cargo test --test corpus` | a wrong *expectation* -- it runs against the real `regex` |
 | Conformance corpus, web leg | `cargo test --target wasm32-unknown-unknown --test corpus` | the web backend disagreeing with upstream |
+| Upstream suite, both legs | `cargo test --test upstream` (per target) | drift from `regex`'s own vendored `testdata/*.toml` |
 | Differential fuzzing | `cargo test --release --test differential` | translation bugs on generated patterns |
 
 The corpus is one declarative file run by both legs. The native leg machine-checks every
@@ -172,6 +173,16 @@ upstream reality; the web leg then runs the same file against this crate compile
 under Node. Passing both is what "`us-on-web` == `upstream-on-native`" means, byte offsets
 included. (Writing the corpus, four of the hand-written expectations were wrong; the
 native leg caught all four.)
+
+The upstream suite is `regex` 1.11.3's own `testdata/*.toml`, vendored verbatim under
+`tests/upstream/` and driven by upstream's own `regex-test` harness, ported to build this
+crate instead. It runs the same two-leg scheme as the corpus: the native leg runs every
+test with no skips, proving the vendored data and the ported harness still agree with
+upstream reality, and the web leg runs behind the `SKIP_WEB` list in `tests/upstream.rs`.
+That list is the parity metric -- 126 of the suite's tests today, every one a documented
+compile-time rejection (empty-matchable repetition bodies, captures inside repetition,
+`\p{...}` properties JS lacks; see `SUPPORT.md`) and none a behavioural mismatch -- and it
+should only shrink. The web leg still exercises ~2,400 probes against the web backend.
 
 The differential fuzzer is the layer most likely to catch real bugs. It generates patterns
 from the supported grammar, runs them through the real `regex` for the expected answer,
@@ -184,9 +195,9 @@ the `\p{...}` name table with `ci/gen-unicode-names.py`.
 
 ## Status
 
-Working and tested end to end: the corpus passes on both backends, the API-parity suite
-compiles and passes against both, and the differential fuzzer runs clean over tens of
-thousands of generated cases.
+Working and tested end to end: the corpus and the vendored upstream suite pass on both
+backends, the API-parity suite compiles and passes against both, and the differential
+fuzzer runs clean over tens of thousands of generated cases.
 
 Known gaps:
 
@@ -195,9 +206,10 @@ Known gaps:
   would shrink substantially if packed; the code half is dominated by `format!` in the
   emitter's string building.
 - **`regex::bytes`** is native-only, as designed for this release.
-- **Upstream test-suite import** (vendoring `regex`'s own `testdata/*.toml` behind a
-  skip-list) is not done yet. The corpus and the fuzzer cover the same ground, but the
-  skip-list shrinkage metric it would give is genuinely useful and it should follow.
+- **The upstream skip-list is 126 entries long.** All of them are compile-time
+  rejections of constructs the web backend deliberately refuses (see `SUPPORT.md`);
+  supporting the rewritable ones -- bounded empty-matchable repetitions especially --
+  would shrink the list.
 
 See [DESIGN.md](DESIGN.md) for the full design rationale, and `SUPPORT.md` for the
 construct-by-construct matrix.
