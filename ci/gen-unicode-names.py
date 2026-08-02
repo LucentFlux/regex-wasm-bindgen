@@ -32,8 +32,14 @@ Usage:
     ci/gen-unicode-names.py \\
         ~/.cargo/registry/src/*/regex-syntax-0.8.11/src \\
         > src/syntax/unicode_names.rs
+
+`--check FILE` regenerates without writing and exits non-zero if `FILE` differs,
+which is how the committed table is held to what this script actually produces:
+
+    ci/gen-unicode-names.py SRC --check src/syntax/unicode_names.rs
 """
 
+import difflib
 import json
 import re
 import subprocess
@@ -119,7 +125,7 @@ def parse_bool_properties(src: Path):
 
 def node(script: str, payload) -> object:
     proc = subprocess.run(
-        ["node", "--max-old-space-size=4096", "-e", script],
+        ["node", "-e", script],
         input=json.dumps(payload),
         capture_output=True,
         text=True,
@@ -152,6 +158,12 @@ def node_equivalent(pairs):
     does not match from a string of every code point (newline-separated, so that
     adjacent surrogates cannot pair up into something else); two properties that
     survive with identical text hold identical code points.
+
+    Under the `v` flag the emitter ships, and not `u`: a spelling accepted under
+    one and not the other is exactly the kind of thing this is here to catch. A
+    body that will not compile at all (a property of strings, say, which `\\P{}`
+    rejects outright) counts as not equivalent, which puts it back on the
+    keep-the-long-spelling path rather than ending the run.
     """
     return node(
         """
@@ -159,12 +171,14 @@ const pairs = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 const all = [];
 for (let cp = 0; cp <= 0x10FFFF; cp++) all.push(String.fromCodePoint(cp));
 const universe = all.join("\\n");
-const cache = new Map();
 const members = p => {
-  if (!cache.has(p)) cache.set(p, universe.replace(new RegExp("\\\\P{" + p + "}", "gu"), ""));
-  return cache.get(p);
+  try { return universe.replace(new RegExp("\\\\P{" + p + "}", "gv"), ""); }
+  catch { return null; }
 };
-console.log(JSON.stringify(pairs.map(([a, b]) => members(a) === members(b))));
+console.log(JSON.stringify(pairs.map(([a, b]) => {
+  const held = members(a);
+  return held !== null && held === members(b);
+})));
 """,
         pairs,
     )
@@ -230,7 +244,8 @@ class Shortener:
             {body for _, cands, wrap in self.requests for c in cands for body in wrap(c)}
         )
         # Shortest first, ties broken lexicographically: the table has to be a
-        # function of its inputs alone, or `--check` regeneration would flap.
+        # function of its inputs alone, or `--check` would flap against a table
+        # that is perfectly good.
         shortlist = []
         for canonical, cands, wrap in self.requests:
             ok = [c for c in cands if all(b in accepted for b in wrap(c))]
@@ -326,10 +341,15 @@ def rust_str(s: str) -> str:
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
+    args = sys.argv[1:]
+    check = None
+    if len(args) == 3 and args[1] == "--check":
+        check = Path(args[2])
+        args = args[:1]
+    if len(args) != 1:
         print(__doc__, file=sys.stderr)
         return 2
-    src = Path(sys.argv[1])
+    src = Path(args[0])
 
     prop_names = parse_property_names(src)
     prop_values = parse_property_values(src)
@@ -340,25 +360,12 @@ def main() -> int:
         (src / "unicode_tables" / "property_values.rs").read_text(),
     ).group(1)
 
-    # --- which spellings does this engine understand? -----------------------
-    gencat_vals = sorted({v for _, v in prop_values["General_Category"]})
-    script_vals = sorted({v for _, v in prop_values["Script"]})
-    js_ok = node_supports(
-        [f"General_Category={v}" for v in gencat_vals]
-        + [f"Script={v}" for v in script_vals]
-        + [f"Script_Extensions={v}" for v in script_vals]
-        + list(bool_props)
-    )
-
-    # --- and what is the shortest spelling it understands? ------------------
-    aliases_of: dict[str, set[str]] = {}
-    for alias, value in prop_values["General_Category"] + prop_values["Script"]:
-        aliases_of.setdefault(value, set()).add(alias)
-    for alias, canon in prop_names:
-        aliases_of.setdefault(canon, set()).add(alias)
-
+    # --- which key spellings does this engine understand? -------------------
     # `gc=`/`sc=`/`scx=` are spec-mandated, but the point of this generator is
-    # that nothing about the host engine is assumed.
+    # that nothing about the host engine is assumed. These are settled first
+    # because every probe below goes through them: what is put to `node` is then
+    # the exact body the emitter will write, key and value together, rather than
+    # two shortenings verified apart and composed on trust.
     def key_probe(canonical: str, key: str) -> str:
         return f"{key}={'Letter' if canonical == 'General_Category' else 'Adlam'}"
 
@@ -371,18 +378,40 @@ def main() -> int:
             print(f"warning: `{short}=` rejected; keeping `{canonical}=`", file=sys.stderr)
             keys[canonical] = canonical
 
+    def gc_body(value: str) -> str:
+        return f"{keys['General_Category']}={value}"
+
+    def sc_body(value: str) -> str:
+        return f"{keys['Script']}={value}"
+
+    def scx_body(value: str) -> str:
+        return f"{keys['Script_Extensions']}={value}"
+
+    # --- which value spellings does it understand? --------------------------
+    gencat_vals = sorted({v for _, v in prop_values["General_Category"]})
+    script_vals = sorted({v for _, v in prop_values["Script"]})
+    js_ok = node_supports(
+        [gc_body(v) for v in gencat_vals]
+        + [sc_body(v) for v in script_vals]
+        + [scx_body(v) for v in script_vals]
+        + list(bool_props)
+    )
+
+    # --- and what is the shortest spelling it understands? ------------------
+    aliases_of: dict[str, set[str]] = {}
+    for alias, value in prop_values["General_Category"] + prop_values["Script"]:
+        aliases_of.setdefault(value, set()).add(alias)
+    for alias, canon in prop_names:
+        aliases_of.setdefault(canon, set()).add(alias)
+
     shortener = Shortener()
     for value in gencat_vals:
-        if f"General_Category={value}" in js_ok:
-            shortener.request(
-                value, aliases_of[value], lambda s: [f"General_Category={s}"]
-            )
+        if gc_body(value) in js_ok:
+            shortener.request(value, aliases_of[value], lambda s: [gc_body(s)])
     for value in script_vals:
-        if f"Script={value}" in js_ok and f"Script_Extensions={value}" in js_ok:
+        if sc_body(value) in js_ok and scx_body(value) in js_ok:
             shortener.request(
-                value,
-                aliases_of[value],
-                lambda s: [f"Script={s}", f"Script_Extensions={s}"],
+                value, aliases_of[value], lambda s: [sc_body(s), scx_body(s)]
             )
     for canon in bool_props:
         if canon in js_ok:
@@ -415,7 +444,7 @@ def main() -> int:
     for alias, value in prop_values["General_Category"]:
         if alias in GENCAT_SPECIALS:
             continue
-        if f"General_Category={value}" in js_ok:
+        if gc_body(value) in js_ok:
             gencat.append((alias, gencat_id(value)))
         else:
             gencat_rejected.append(alias)
@@ -424,7 +453,7 @@ def main() -> int:
     script_id = group("SCRIPT")
     script, script_rejected = [], []
     for alias, value in prop_values["Script"]:
-        if f"Script={value}" in js_ok and f"Script_Extensions={value}" in js_ok:
+        if sc_body(value) in js_ok and scx_body(value) in js_ok:
             script.append((alias, script_id(value)))
         else:
             script_rejected.append(alias)
@@ -479,61 +508,77 @@ def main() -> int:
     blob.arena("SPELLINGS", spellings)
     blob.arena("REJECTED_KEY_NAMES", REJECTED_KEYS)
 
-    print("// @generated by ci/gen-unicode-names.py -- do not edit by hand.")
-    print("//")
-    print("// Property *name* mappings only: `regex` matches Unicode property names")
-    print("// loosely, JavaScript demands one exact spelling, and this table bridges the")
-    print("// two. There is deliberately no code-point data here -- classifying code")
-    print("// points is the host engine's job (DESIGN.md 5.2), which is what keeps the")
-    print("// web backend's size budget (DESIGN.md 10) achievable.")
-    print("//")
-    print("// Everything is packed into one byte blob, because slices of `(&str, u16)`")
-    print("// spend more than half their bytes on pointers and padding. `syntax/unicode.rs`")
-    print("// documents the wire format and decodes it.")
-    print("//")
-    print(f"// Alias data: regex-syntax, UCD {unicode_version}.")
-    print("// JS-acceptance filter: the `node` build this was generated against.")
-    print()
-    print("use core::ops::Range;")
-    print()
-    print("pub static BLOB: &[u8] = b\"\\")
+    out = []
+    w = out.append
+    w("// @generated by ci/gen-unicode-names.py -- do not edit by hand.")
+    w("//")
+    w("// Property *name* mappings only: `regex` matches Unicode property names")
+    w("// loosely, JavaScript demands one exact spelling, and this table bridges the")
+    w("// two. There is deliberately no code-point data here -- classifying code")
+    w("// points is the host engine's job (DESIGN.md 5.2), which is what keeps the")
+    w("// web backend's size budget (DESIGN.md 10) achievable.")
+    w("//")
+    w("// Everything is packed into one byte blob, because slices of `(&str, u16)`")
+    w("// spend more than half their bytes on pointers and padding. `syntax/unicode.rs`")
+    w("// documents the wire format and decodes it.")
+    w("//")
+    w(f"// Alias data: regex-syntax, UCD {unicode_version}.")
+    w("// JS-acceptance filter: the `node` build this was generated against.")
+    w("")
+    w("use core::ops::Range;")
+    w("")
+    w('pub static BLOB: &[u8] = b"\\')
     lines = blob.literal()
     for i, line in enumerate(lines):
-        print(f"    {line}" + ("\\" if i + 1 < len(lines) else '";'))
-    print()
-    print("/// Front-coded alias streams, each carrying a one-byte spelling id")
-    print("/// (`REJECTED_VALUES` and `SHADOWED_BY_PROPERTY_NAME` carry no payload).")
+        w(f"    {line}" + ("\\" if i + 1 < len(lines) else '";'))
+    w("")
+    w("/// Front-coded alias streams, each carrying a one-byte spelling id")
+    w("/// (`REJECTED_VALUES` and `SHADOWED_BY_PROPERTY_NAME` carry no payload).")
     for name, (start, end) in blob.streams.items():
-        print(f"pub const {name}: Range<usize> = {start}..{end};")
-    print()
-    print("/// Length-prefixed string arenas, addressed by index from these offsets.")
+        w(f"pub const {name}: Range<usize> = {start}..{end};")
+    w("")
+    w("/// Length-prefixed string arenas, addressed by index from these offsets.")
     for name, start in blob.arenas.items():
-        print(f"pub const {name}: usize = {start};")
-    print()
-    print("/// Where each table's spelling ids start within [`SPELLINGS`].")
+        w(f"pub const {name}: usize = {start};")
+    w("")
+    w("/// Where each table's spelling ids start within [`SPELLINGS`].")
     for name, base in bases.items():
-        print(f"pub const {name}_BASE: usize = {base};")
-    print()
-    print("/// Long enough for the longest alias the streams reconstruct.")
-    print(f"pub const MAX_ALIAS_LEN: usize = {blob.max_alias};")
-    print()
-    print("/// The `\\p{key=value}` keys we emit, shortest spelling the engine accepts.")
+        w(f"pub const {name}_BASE: usize = {base};")
+    w("")
+    w("/// Long enough for the longest alias the streams reconstruct.")
+    w(f"pub const MAX_ALIAS_LEN: usize = {blob.max_alias};")
+    w("")
+    w("/// The `\\p{key=value}` keys we emit, shortest spelling the engine accepts.")
     for canonical, short in keys.items():
         name = {
             "General_Category": "GENERAL_CATEGORY_KEY",
             "Script": "SCRIPT_KEY",
             "Script_Extensions": "SCRIPT_EXTENSIONS_KEY",
         }[canonical]
-        print(f"pub const {name}: &str = {rust_str(short)};")
-    print()
-    print(f"pub const UCD_VERSION: &str = {rust_str(unicode_version)};")
+        w(f"pub const {name}: &str = {rust_str(short)};")
+    w("")
+    w(f"pub const UCD_VERSION: &str = {rust_str(unicode_version)};")
+    source = "".join(line + "\n" for line in out)
 
     print(
         f"note: blob is {len(blob.data)} B"
         f" ({', '.join(f'{n} {e - s}' for n, (s, e) in blob.streams.items())})",
         file=sys.stderr,
     )
-    return 0
+
+    if check is None:
+        sys.stdout.write(source)
+        return 0
+    if check.read_text() == source:
+        print(f"note: {check} is up to date", file=sys.stderr)
+        return 0
+    print(f"error: {check} is not what this script generates:", file=sys.stderr)
+    diff = difflib.unified_diff(
+        check.read_text().splitlines(), source.splitlines(), str(check), "regenerated"
+    )
+    for line in list(diff)[:40]:
+        print(line, file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":

@@ -150,12 +150,20 @@ fn listed(stream: Range<usize>, key: &str) -> bool {
 
 fn prop_key(key: &str) -> Option<PropKey> {
     let at = find(names::PROP_KEYS, 1, key)?;
-    Some(match names::BLOB[at] {
-        0 => PropKey::GeneralCategory,
-        1 => PropKey::Script,
-        2 => PropKey::ScriptExtensions,
-        kind => PropKey::Rejected(arena_str(names::REJECTED_KEY_NAMES, (kind & 0x7f) as usize)),
-    })
+    // The generator writes `0x80 | index` for a rejected key and nothing else
+    // above 2, so anything in between is a table that no longer matches this
+    // decoder -- better an unknown property than a name sliced out of the
+    // arena's neighbours.
+    match names::BLOB[at] {
+        0 => Some(PropKey::GeneralCategory),
+        1 => Some(PropKey::Script),
+        2 => Some(PropKey::ScriptExtensions),
+        kind if kind & 0x80 != 0 => Some(PropKey::Rejected(arena_str(
+            names::REJECTED_KEY_NAMES,
+            (kind & 0x7f) as usize,
+        ))),
+        _ => None,
+    }
 }
 
 /// `\p{key=value}`, built without `format!` -- this is on the hot path for

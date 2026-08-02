@@ -196,7 +196,9 @@ wasm in the loop, so a failing case prints the pattern, the haystack, the emitte
 result sets and a reproducing seed.
 
 Regenerate goldens and `SUPPORT.md` with `UPDATE_GOLDEN=1 cargo test --test golden`, and
-the `\p{...}` name table with `ci/gen-unicode-names.py`.
+the `\p{...}` name table with `ci/gen-unicode-names.py` (which needs `node` and a
+`regex-syntax` checkout; `--check` re-derives the table and diffs it against the committed
+one instead of writing it).
 
 ## Status
 
