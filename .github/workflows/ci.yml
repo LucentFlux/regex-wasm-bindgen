@@ -25,7 +25,8 @@ jobs:
         run: "! cargo check --target wasm32-unknown-unknown --no-default-features"
 
   test-host:
-    # Transpiler goldens, parse agreement, the corpus's native leg.
+    # Transpiler goldens, parse agreement, and the native legs of the corpus
+    # and the vendored upstream suite.
     strategy:
       fail-fast: false
       matrix:
@@ -36,10 +37,11 @@ jobs:
       - run: rustup toolchain install ${{ matrix.rust }} --profile minimal
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - run: cargo +${{ matrix.rust }} test --lib --test corpus --test golden --test parse_agreement --test api_parity
+      - run: cargo +${{ matrix.rust }} test --lib --test corpus --test golden --test parse_agreement --test api_parity --test upstream
 
   test-web-node:
-    # The corpus's web leg: this crate compiled to wasm, run by Node.
+    # The web legs of the corpus and the vendored upstream suite: this crate
+    # compiled to wasm, run by Node.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -48,7 +50,7 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - uses: taiki-e/install-action@v2
         with: { tool: "wasm-bindgen-cli@0.2.126" }
-      - run: cargo test --target wasm32-unknown-unknown --test corpus --test api_parity
+      - run: cargo test --target wasm32-unknown-unknown --test corpus --test api_parity --test upstream
 
   test-differential:
     # Fixed-seed smoke batch (DESIGN.md 9.4). The nightly workflow runs the
