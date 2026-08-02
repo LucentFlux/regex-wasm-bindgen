@@ -127,43 +127,43 @@ groups:  [None]
 static:  Some(0)
 
 pattern: "\\p{L}"
-source:  \p{General_Category=Letter}
+source:  \p{gc=L}
 flags:   dgv
 groups:  [None]
 static:  Some(0)
 
 pattern: "\\P{L}"
-source:  \P{General_Category=Letter}
+source:  \P{gc=L}
 flags:   dgv
 groups:  [None]
 static:  Some(0)
 
 pattern: "\\pL"
-source:  \p{General_Category=Letter}
+source:  \p{gc=L}
 flags:   dgv
 groups:  [None]
 static:  Some(0)
 
 pattern: "\\p{Greek}"
-source:  \p{Script=Greek}
+source:  \p{sc=Grek}
 flags:   dgv
 groups:  [None]
 static:  Some(0)
 
 pattern: "\\p{sc=Greek}"
-source:  \p{Script=Greek}
+source:  \p{sc=Grek}
 flags:   dgv
 groups:  [None]
 static:  Some(0)
 
 pattern: "\\p{scx=Katakana}"
-source:  \p{Script_Extensions=Katakana}
+source:  \p{scx=Kana}
 flags:   dgv
 groups:  [None]
 static:  Some(0)
 
 pattern: "\\p{ general_category = uppercase letter }"
-source:  \p{General_Category=Uppercase_Letter}
+source:  \p{gc=Lu}
 flags:   dgv
 groups:  [None]
 static:  Some(0)
@@ -193,13 +193,13 @@ groups:  [None]
 static:  Some(0)
 
 pattern: "\\p{digit}"
-source:  \p{General_Category=Decimal_Number}
+source:  \p{gc=Nd}
 flags:   dgv
 groups:  [None]
 static:  Some(0)
 
 pattern: "\\p{space}"
-source:  \p{White_Space}
+source:  \p{WSpace}
 flags:   dgv
 groups:  [None]
 static:  Some(0)

@@ -6,851 +6,251 @@
 // points is the host engine's job (DESIGN.md 5.2), which is what keeps the
 // web backend's size budget (DESIGN.md 10) achievable.
 //
+// Everything is packed into one byte blob, because slices of `(&str, u16)`
+// spend more than half their bytes on pointers and padding. `syntax/unicode.rs`
+// documents the wire format and decodes it.
+//
 // Alias data: regex-syntax, UCD 16.0.0.
 // JS-acceptance filter: the `node` build this was generated against.
 
-/// What a `\p{key=value}` key resolves to.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PropKey {
-    GeneralCategory,
-    Script,
-    ScriptExtensions,
-    /// Parses upstream, but the host engine has no equivalent.
-    Rejected(&'static str),
-}
+use core::ops::Range;
 
-pub static PROP_KEYS: &[(&str, PropKey)] = &[
-    ("age", PropKey::Rejected("Age")),
-    ("gc", PropKey::GeneralCategory),
-    ("gcb", PropKey::Rejected("Grapheme_Cluster_Break")),
-    ("generalcategory", PropKey::GeneralCategory),
-    ("graphemeclusterbreak", PropKey::Rejected("Grapheme_Cluster_Break")),
-    ("sb", PropKey::Rejected("Sentence_Break")),
-    ("sc", PropKey::Script),
-    ("script", PropKey::Script),
-    ("scriptextensions", PropKey::ScriptExtensions),
-    ("scx", PropKey::ScriptExtensions),
-    ("sentencebreak", PropKey::Rejected("Sentence_Break")),
-    ("wb", PropKey::Rejected("Word_Break")),
-    ("wordbreak", PropKey::Rejected("Word_Break")),
-];
+pub static BLOB: &[u8] = b"\
+    \x03age\x80\x02gc\x00!b\x81\x1eeneralcateg\
+    \x6fry\x00\x1f\x13raphemeclusterbrea\
+    \x6b\x81\x02sb\x83\x11c\x01$ript\x01jextensio\
+    \x6es\x02!x\x02\x1centencebreak\x83\x02wb\x82\
+    \x18ordbreak\x82\x01c\x00\x1aasedletter\
+    \x01\x11c\x02\x11f\x03\x1f\x0flosepunctuation\
+    \x04\x11n\x05#trl\x02\x11o\x06+mbiningmark\
+    \x07/\x12nnectorpunctuation\x084t\
+    \x72ol\x02\x11s\x09\x1durrencysymbol\x0a\x0f\x0f\
+    \x64ashpunctuation\x0b\x1cecimaln\
+    \x75mber\x0c\x14igit\x0c\x0denclosingma\
+    \x72k\x0d\x0f\x10finalpunctuation\x0e\x15o\
+    \x72mat\x03\x0f\x12initialpunctuatio\
+    \x6e\x0f\x01l\x10\x11c\x01\x15etter\x10fnumber\x11\x1c\
+    \x69neseparator\x12\x11l\x13\x11m\x14\x11o\x15-w\
+    \x65rcaseletter\x13\x11t\x16\x11u\x17\x01m\x07\x13a\
+    \x72k\x07(thsymbol\x18\x11c\x19\x11e\x0d\x11n\x1a\x1do\
+    \x64ifierletter\x14\x86symbol\x1b\x01n\x1c\
+    \x11d\x0c\x11l\x11\x11o\x1d,nspacingmark\x1a\x15\
+    \x75mber\x1c\x0f\x0fopenpunctuation\x1e\
+    \x14ther\x00Vletter\x15Vnumber\x1d[p\
+    \x75nctuation\x1fVsymbol\x20\x01p!\x1f\x11\
+    \x61ragraphseparator\x22\x11c\x08\x11d\x0b\
+    \x11e\x04\x11f\x0e\x11i\x0f\x11o\x1f\x19rivateuse\x06\x11\
+    \x73\x1e\x14unct!Vuation!\x01s#\x11c\x0a\x18e\
+    \x70arator$\x11k\x1b\x11m\x18\x11o\x20\x1dpacese\
+    \x70arator%Gingmark\x19\x18urroga\
+    \x74e\x09\x15ymbol#\x0f\x0ftitlecaselet\
+    \x74er\x16\x0aunassigned\x05\x1eppercas\
+    \x65letter\x17\x01z$\x11l\x12\x11p\x22\x11s%\x05adl\
+    \x61m\x001m\x00\x13ghb\x01\x13hom\x02\x1f\x13natoli\
+    \x61nhieroglyphs\x03\x13rab\x04Bic\x04&\
+    \x6denian\x051i\x061n\x05\x16vestan\x07\x22st\
+    \x07\x04bali\x08Dnese\x08\x22mu\x09Am\x09\x22ss\x0a\
+    \x44avah\x0a#tak\x0b1k\x0b\x13eng\x0cCali\x0c\
+    \x18haiksuki\x0d\x22ks\x0d\x13opo\x0eDmofo\
+    \x0e\x13rah\x0fBmi\x0f1i\x10Clle\x10\x13ugi\x11D\
+    \x6eese\x11\x22hd\x122id\x12\x04cakm\x13/\x10nad\
+    \x69anaboriginal\x141s\x14\x22ri\x15Ban\
+    \x15/\x0fucasianalbanian\x01\x15hakm\
+    \x61\x131m\x16\x22er\x17Dokee\x17(orasmian\
+    \x18\x22rs\x18\x15ommon\x19\x22pt\x1aBic\x1a\x13pmn\
+    \x1b\x22rt\x1c\x18uneiform\x1d\x16ypriot\x1cG\
+    \x6fminoan\x1b&rillic\x1e1l\x1e\x07dese\
+    \x72et\x1f\x22va\x20Fnagari\x20\x13iak!(ve\
+    \x73akuru!\x13ogr\x22Aa\x22\x13srt\x1f\x13upl\
+    \x23Doyan#\x04egyp$O\x0ftianhiero\
+    \x67lyphs$\x13lba%Csan%\x22ym&Cai\
+    \x63&\x13thi'Dopic'\x04gara(Ay(\x13e\
+    \x6fr)Dgian)\x13lag*Folitic*\x13o\
+    \x6eg+1m,\x22th-Bic-\x13ran.Ctha.\
+    \x23eek/1k/\x17ujarati01r0\x22kh1\
+    \x2anjalagondi+&rmukhi21u2G\
+    \x6egkhema1\x03han31g4Bul41i3J\
+    \x66irohingya51o64unoo6\x22tr7\
+    \x42an7\x13ebr8Bew8\x13ira9Dgana9\
+    \x13luw\x03\x13mng:1p;\x13ung<\x0f\x0fimpe\
+    \x72ialaramaic\x06\x18nherited=/\x12\
+    \x73criptionalpahlavi>\xf6rthi\
+    \x61n?\x13tal@\x04javaADneseA\x06kai\
+    \x74hiB\x22liC\x22naD4nadaE&takan\
+    \x61D\x22wiF%yahliC\x13harGFoshth\
+    \x69G/\x0fitansmallscriptH#mer\
+    \x491rI\x22ojJBkiJ'udawadiK\x17ir\
+    \x61traiL\x22tsH\x13ndaE\x13raiL\x13thi\
+    \x42\x04lanaM!oN1oN#tinO1nO\x13ep\
+    \x63PBhaP\x13imbQAuQ\x22naR1bS4ea\
+    \x72aRabS\x22suT\x13yciUBanU\x22diVB\
+    \x61nV\x08mahajaniW1jW\x22kaXCsar\
+    \x58'layalamY\x22ndZCaicZ1i[Fc\
+    \x68aean[\x22rc\x5cChen\x5c*saramgon\
+    \x64i,\x1aedefaidrin]1f])eteim\
+    \x61yek^\x22nd_Hekikakui_\x22rc`1\
+    \x6faKiticcursive`\x8bhierogly\
+    \x70hsa\x13iaob\x13lymY\x13odic\x22ngdE\
+    \x6fliand\x12roe1oe\x13tei^\x13ultfC\
+    \x61nif\x16yanmarg\x22mrg\x09nabatae\
+    \x61nh\x22gmiFundarii\x22ndjGinag\
+    \x61rij\x22rbk\x13bath\x13ewal6tailu\
+    \x65m\x12kon1on\x13shuo\x14ushuo\x1f\x13yi\
+    \x61kengpuachuehmong;\x04ogamp\
+    \x23hamp\x16lchikiq1kq*dhungar\
+    \x69an<6italic@<northarabia\
+    \x6ek6permicrdsians7sogdian\
+    \x74Zutharabianu6turkicv6uy\
+    \x67hurw$onalx\x13naox\x14riyay\x22k\
+    \x68v\x22yay\x14sagez\x22gez\x22ma{Cnya\
+    \x7b\x13ugrw\x0bpahawhhmong:\x22lm|E\
+    \x79rene|\x22uc}Einhau}\x13ermr\x13h\
+    \x61g~Cspa~\x22li>1p\x7f\x22nx\x80(oeni\
+    \x63ian\x80\x13lrdb\x13rti?\x1dsalterpa\
+    \x68lavi\x7f\x04qaac\x1a1i=\x06rejang\x81\x13\
+    \x6ang\x81\x13ohg5\x14unic\x821r\x82\x09samar\
+    \x69tan\x831r\x83\x22rbu\x22ur\x84Fashtra\x84\
+    \x13gnw\x85\x16harada\x864vian\x871w\x87\x22r\
+    \x64\x86\x13idd\x88Cham\x88)gnwriting\x85\x22\
+    \x6edK1h\x89Cala\x89\x13ogd\x8aCian\x8a1ot\
+    \x22ra\x8bGsompeng\x8b\x22yo\x8cCmbo\x8c\x13u\
+    \x6ed\x8dEanese\x8d1u\x8eCwar\x8e\x13ylo\x8fG\
+    \x74inagri\x8f\x22rc\x903iac\x90\x07tagalo\
+    \x67\x911b\x92Danwa\x92#ile\x934thamM4v\
+    \x69et\x94\x22kr\x95Ai\x95\x22le\x931um#mil\x961\
+    \x6c\x96\x22ng\x97Bsa\x98But\x97\x22vt\x94\x13elu\x99B\
+    \x67u\x99\x13fng\x9a\x13glg\x91\x13haa\x9bBna\x9b1i\
+    \x9c\x16ibetan\x9d1t\x9d&finagh\x9a\x22rh\x9e\
+    \x43uta\x9e\x13nsa\x98\x15odhri\x9f1r\x9f\x22to\xa0\
+    \x1bulutigalari\xa1\x22tg\xa1\x04ugar\xa2D\
+    \x69tic\xa2\x16nknown\xa3\x03vai\xa41i\xa4\x13it\
+    \x68\xa5Dkuqi\xa5\x06wancho\xa6\x22ra\xa7Fngc\
+    \x69ti\xa7\x13cho\xa6\x04xpeos\x13sux\x1d\x04yez\
+    \x69\xa8Bdi\xa8\x11i\xa9\x22ii\xa9\x0f\x0fzanabazar\
+    \x73quare\xaa1b\xaa\x13inh=\x13yyy\x19\x13zzz\
+    \xa3\x04ahex\x00\x14lpha\x01Ubetic\x01\x1csci\
+    \x69hexdigit\x00\x05bidic\x02Vontrol\
+    \x02Am\x03Wirrored\x03\x05cased\x04Iign\
+    \x6frable\x05\x1f\x14hangeswhencasef\
+    \x6flded\x06\xf6mapped\x07\xbalowercase\
+    \x64\x08\xbatitlecased\x09\xbauppercase\
+    \x64\x0a\x11i\x05\x13wcf\x061m\x07!l\x08!t\x09!u\x0a\x04d\
+    \x61sh\x0b\x1f\x18efaultignorablecod\
+    \x65point\x0c!p\x0d7recated\x0d\x11i\x0c!a\
+    \x0e6critic\x0e\x05ebase\x0f\x14comp\x10\x13m\
+    \x6fd\x112ji\x12Ycomponent\x10Xmodif\
+    \x69er\x11\xd4base\x0f\x5cpresentation\x13\
+    \x14pres\x13\x12xt\x14?\x11endedpictogr\
+    \x61phic\x15qr\x144pict\x15\x0cgrapheme\
+    \x62ase\x16\x86extend\x17$base\x16#ext\x17\
+    \x03hex\x185digit\x18\x03idc\x197ontinu\
+    \x65\x19\x22eo\x1aGgraphic\x1a!s\x1b1b\x1cMin\
+    \x61ryoperator\x1c1t\x1dCart\x1bNrin\
+    \x61ryoperator\x1d\x05joinc\x1eVontr\
+    \x6fl\x1e\x03loe\x1f/\x13gicalorderexce\
+    \x70tion\x1f#wer\x20Tcase\x20\x04math!\x05\
+    \x6echar\x22\x1f\x14oncharactercodep\
+    \x6fint\x22\x06patsyn#:ternsyntax\
+    \x23zwhitespace$2ws$\x05qmark%\
+    \x1cuotationmark%\x07radical&\x1f\
+    \x10egionalindicator'\x11i'\x02sd\
+    \x28\x1f\x0fentenceterminal)\x19oftd\
+    \x6ftted(\x14pace*\x14term)\x04term+\
+    \x4f\x0finalpunctuation+\x05uideo\
+    \x2c\x1f\x0fnifiedideograph,\x14pper\
+    \x2dTcase-\x0f\x11variationselect\
+    \x6fr.\x11s.\x0awhitespace*\x15space\
+    \x2a\x04xidc/Gontinue/1s0Dtart\
+    \x30\x0cgraphemelink$link\x04hrkt\
+    \x15yphen\x0f\x14idcompatmathcont\
+    \x69nue\xc5start\x22suLnaryoperat\
+    \x6fr\x0f\x12katakanaorhiragana\x03m\
+    \x63m\x1f\x14odifiercombiningmark\
+    \x06oalpha\x12di\x15grext\x13idc1s\x15l\
+    \x6fwer\x14math\x1etheralphabetic\
+    \x5f\x19defaultignorablecodepo\
+    \x69nt^graphemeextendZidcon\
+    \x74inueustartYlowercaseTma\
+    \x74hYuppercase\x15upper\x03pcm\x1f\x19\
+    \x72ependedconcatenationmar\
+    \x6b\x01C\x02LC\x02Cc\x02Cf\x02Pe\x02Cn\x02Co\x01M\x02\
+    \x50c\x02Cs\x02Sc\x02Pd\x02Nd\x02Me\x02Pf\x02Pi\x01\
+    \x4c\x02Nl\x02Zl\x02Ll\x02Lm\x02Lo\x02Lt\x02Lu\x02S\
+    \x6d\x02Mc\x02Mn\x02Sk\x01N\x02No\x02Ps\x02Po\x02So\
+    \x01P\x02Zp\x01S\x01Z\x02Zs\x04Adlm\x04Aghb\x04A\
+    \x68om\x04Hluw\x04Arab\x04Armn\x04Armi\x04\
+    \x41vst\x04Bali\x04Bamu\x04Bass\x04Batk\
+    \x04Beng\x04Bhks\x04Bopo\x04Brah\x04Bra\
+    \x69\x04Bugi\x04Buhd\x04Cakm\x04Cans\x04Ca\
+    \x72i\x04Cham\x04Cher\x04Chrs\x04Zyyy\x04C\
+    \x6fpt\x04Cpmn\x04Cprt\x04Xsux\x04Cyrl\x04\
+    \x44srt\x04Deva\x04Diak\x04Dogr\x04Dupl\
+    \x04Egyp\x04Elba\x04Elym\x04Ethi\x04Gar\
+    \x61\x04Geor\x04Glag\x04Gong\x04Gonm\x04Go\
+    \x74h\x04Gran\x04Grek\x04Gujr\x04Gukh\x04G\
+    \x75ru\x03Han\x04Hang\x04Rohg\x04Hano\x04H\
+    \x61tr\x04Hebr\x04Hira\x04Hmng\x04Hmnp\x04\
+    \x48ung\x04Qaai\x04Phli\x04Prti\x04Ital\
+    \x04Java\x04Kthi\x04Kali\x04Kana\x04Knd\
+    \x61\x04Kawi\x04Khar\x04Kits\x04Khmr\x04Kh\
+    \x6fj\x04Sind\x04Krai\x04Lana\x03Lao\x04La\
+    \x74n\x04Lepc\x04Limb\x04Lina\x04Linb\x04L\
+    \x69su\x04Lyci\x04Lydi\x04Mahj\x04Maka\x04\
+    \x4dlym\x04Mand\x04Mani\x04Marc\x04Medf\
+    \x04Mtei\x04Mend\x04Merc\x04Mero\x04Mia\
+    \x6f\x04Modi\x04Mong\x03Mro\x04Mult\x04Mym\
+    \x72\x04Nbat\x04Nagm\x04Nand\x04Narb\x04Ne\
+    \x77a\x04Talu\x03Nko\x04Nshu\x04Ogam\x04Ol\
+    \x63k\x04Perm\x04Xpeo\x04Sogo\x04Sarb\x04O\
+    \x72kh\x04Ougr\x04Onao\x04Orya\x04Osge\x04\
+    \x4fsma\x04Palm\x04Pauc\x04Phag\x04Phlp\
+    \x04Phnx\x04Rjng\x04Runr\x04Samr\x04Sau\
+    \x72\x04Sgnw\x04Shrd\x04Shaw\x04Sidd\x04Si\
+    \x6eh\x04Sogd\x04Sora\x04Soyo\x04Sund\x04S\
+    \x75nu\x04Sylo\x04Syrc\x04Tglg\x04Tagb\x04\
+    \x54ale\x04Tavt\x04Takr\x04Taml\x04Tang\
+    \x04Tnsa\x04Telu\x04Tfng\x04Thaa\x04Tha\
+    \x69\x04Tibt\x04Tirh\x04Todr\x04Toto\x04Tu\
+    \x74g\x04Ugar\x04Zzzz\x03Vai\x04Vith\x04Wc\
+    \x68o\x04Wara\x04Yezi\x02Yi\x04Zanb\x04AHe\
+    \x78\x05Alpha\x06Bidi_C\x06Bidi_M\x05Ca\
+    \x73ed\x02CI\x04CWCF\x04CWCM\x03CWL\x03CWT\
+    \x03CWU\x04Dash\x02DI\x03Dep\x03Dia\x05EBa\
+    \x73e\x05EComp\x04EMod\x05Emoji\x05EPre\
+    \x73\x03Ext\x07ExtPict\x07Gr_Base\x06Gr\
+    \x5fExt\x03Hex\x03IDC\x04Ideo\x03IDS\x04ID\
+    \x53B\x04IDST\x06Join_C\x03LOE\x05Lower\
+    \x04Math\x05NChar\x07Pat_Syn\x06Pat_\
+    \x57S\x05QMark\x07Radical\x02RI\x02SD\x05S\
+    \x54erm\x06WSpace\x04Term\x05UIdeo\x05U\
+    \x70per\x02VS\x04XIDC\x04XIDS\x03Age\x16Gr\
+    \x61pheme_Cluster_Break\x0aWor\
+    \x64_Break\x0eSentence_Break";
 
-pub static GENERAL_CATEGORY: &[(&str, u16)] = &[
-    ("c", 0),
-    ("casedletter", 1),
-    ("cc", 2),
-    ("cf", 3),
-    ("closepunctuation", 4),
-    ("cn", 5),
-    ("cntrl", 2),
-    ("co", 6),
-    ("combiningmark", 7),
-    ("connectorpunctuation", 8),
-    ("control", 2),
-    ("cs", 9),
-    ("currencysymbol", 10),
-    ("dashpunctuation", 11),
-    ("decimalnumber", 12),
-    ("digit", 12),
-    ("enclosingmark", 13),
-    ("finalpunctuation", 14),
-    ("format", 3),
-    ("initialpunctuation", 15),
-    ("l", 16),
-    ("lc", 1),
-    ("letter", 16),
-    ("letternumber", 17),
-    ("lineseparator", 18),
-    ("ll", 19),
-    ("lm", 20),
-    ("lo", 21),
-    ("lowercaseletter", 19),
-    ("lt", 22),
-    ("lu", 23),
-    ("m", 7),
-    ("mark", 7),
-    ("mathsymbol", 24),
-    ("mc", 25),
-    ("me", 13),
-    ("mn", 26),
-    ("modifierletter", 20),
-    ("modifiersymbol", 27),
-    ("n", 28),
-    ("nd", 12),
-    ("nl", 17),
-    ("no", 29),
-    ("nonspacingmark", 26),
-    ("number", 28),
-    ("openpunctuation", 30),
-    ("other", 0),
-    ("otherletter", 21),
-    ("othernumber", 29),
-    ("otherpunctuation", 31),
-    ("othersymbol", 32),
-    ("p", 33),
-    ("paragraphseparator", 34),
-    ("pc", 8),
-    ("pd", 11),
-    ("pe", 4),
-    ("pf", 14),
-    ("pi", 15),
-    ("po", 31),
-    ("privateuse", 6),
-    ("ps", 30),
-    ("punct", 33),
-    ("punctuation", 33),
-    ("s", 35),
-    ("sc", 10),
-    ("separator", 36),
-    ("sk", 27),
-    ("sm", 24),
-    ("so", 32),
-    ("spaceseparator", 37),
-    ("spacingmark", 25),
-    ("surrogate", 9),
-    ("symbol", 35),
-    ("titlecaseletter", 22),
-    ("unassigned", 5),
-    ("uppercaseletter", 23),
-    ("z", 36),
-    ("zl", 18),
-    ("zp", 34),
-    ("zs", 37),
-];
+/// Front-coded alias streams, each carrying a one-byte spelling id
+/// (`REJECTED_VALUES` and `SHADOWED_BY_PROPERTY_NAME` carry no payload).
+pub const PROP_KEYS: Range<usize> = 0..106;
+pub const GENERAL_CATEGORY: Range<usize> = 106..716;
+pub const SCRIPT: Range<usize> = 716..2689;
+pub const BINARY: Range<usize> = 2689..3481;
+pub const REJECTED_VALUES: Range<usize> = 3481..3769;
+pub const SHADOWED_BY_PROPERTY_NAME: Range<usize> = 3769..3769;
 
-pub static SCRIPT: &[(&str, u16)] = &[
-    ("adlam", 38),
-    ("adlm", 38),
-    ("aghb", 39),
-    ("ahom", 40),
-    ("anatolianhieroglyphs", 41),
-    ("arab", 42),
-    ("arabic", 42),
-    ("armenian", 43),
-    ("armi", 44),
-    ("armn", 43),
-    ("avestan", 45),
-    ("avst", 45),
-    ("bali", 46),
-    ("balinese", 46),
-    ("bamu", 47),
-    ("bamum", 47),
-    ("bass", 48),
-    ("bassavah", 48),
-    ("batak", 49),
-    ("batk", 49),
-    ("beng", 50),
-    ("bengali", 50),
-    ("bhaiksuki", 51),
-    ("bhks", 51),
-    ("bopo", 52),
-    ("bopomofo", 52),
-    ("brah", 53),
-    ("brahmi", 53),
-    ("brai", 54),
-    ("braille", 54),
-    ("bugi", 55),
-    ("buginese", 55),
-    ("buhd", 56),
-    ("buhid", 56),
-    ("cakm", 57),
-    ("canadianaboriginal", 58),
-    ("cans", 58),
-    ("cari", 59),
-    ("carian", 59),
-    ("caucasianalbanian", 39),
-    ("chakma", 57),
-    ("cham", 60),
-    ("cher", 61),
-    ("cherokee", 61),
-    ("chorasmian", 62),
-    ("chrs", 62),
-    ("common", 63),
-    ("copt", 64),
-    ("coptic", 64),
-    ("cpmn", 65),
-    ("cprt", 66),
-    ("cuneiform", 67),
-    ("cypriot", 66),
-    ("cyprominoan", 65),
-    ("cyrillic", 68),
-    ("cyrl", 68),
-    ("deseret", 69),
-    ("deva", 70),
-    ("devanagari", 70),
-    ("diak", 71),
-    ("divesakuru", 71),
-    ("dogr", 72),
-    ("dogra", 72),
-    ("dsrt", 69),
-    ("dupl", 73),
-    ("duployan", 73),
-    ("egyp", 74),
-    ("egyptianhieroglyphs", 74),
-    ("elba", 75),
-    ("elbasan", 75),
-    ("elym", 76),
-    ("elymaic", 76),
-    ("ethi", 77),
-    ("ethiopic", 77),
-    ("gara", 78),
-    ("garay", 78),
-    ("geor", 79),
-    ("georgian", 79),
-    ("glag", 80),
-    ("glagolitic", 80),
-    ("gong", 81),
-    ("gonm", 82),
-    ("goth", 83),
-    ("gothic", 83),
-    ("gran", 84),
-    ("grantha", 84),
-    ("greek", 85),
-    ("grek", 85),
-    ("gujarati", 86),
-    ("gujr", 86),
-    ("gukh", 87),
-    ("gunjalagondi", 81),
-    ("gurmukhi", 88),
-    ("guru", 88),
-    ("gurungkhema", 87),
-    ("han", 89),
-    ("hang", 90),
-    ("hangul", 90),
-    ("hani", 89),
-    ("hanifirohingya", 91),
-    ("hano", 92),
-    ("hanunoo", 92),
-    ("hatr", 93),
-    ("hatran", 93),
-    ("hebr", 94),
-    ("hebrew", 94),
-    ("hira", 95),
-    ("hiragana", 95),
-    ("hluw", 41),
-    ("hmng", 96),
-    ("hmnp", 97),
-    ("hung", 98),
-    ("imperialaramaic", 44),
-    ("inherited", 99),
-    ("inscriptionalpahlavi", 100),
-    ("inscriptionalparthian", 101),
-    ("ital", 102),
-    ("java", 103),
-    ("javanese", 103),
-    ("kaithi", 104),
-    ("kali", 105),
-    ("kana", 106),
-    ("kannada", 107),
-    ("katakana", 106),
-    ("kawi", 108),
-    ("kayahli", 105),
-    ("khar", 109),
-    ("kharoshthi", 109),
-    ("khitansmallscript", 110),
-    ("khmer", 111),
-    ("khmr", 111),
-    ("khoj", 112),
-    ("khojki", 112),
-    ("khudawadi", 113),
-    ("kiratrai", 114),
-    ("kits", 110),
-    ("knda", 107),
-    ("krai", 114),
-    ("kthi", 104),
-    ("lana", 115),
-    ("lao", 116),
-    ("laoo", 116),
-    ("latin", 117),
-    ("latn", 117),
-    ("lepc", 118),
-    ("lepcha", 118),
-    ("limb", 119),
-    ("limbu", 119),
-    ("lina", 120),
-    ("linb", 121),
-    ("lineara", 120),
-    ("linearb", 121),
-    ("lisu", 122),
-    ("lyci", 123),
-    ("lycian", 123),
-    ("lydi", 124),
-    ("lydian", 124),
-    ("mahajani", 125),
-    ("mahj", 125),
-    ("maka", 126),
-    ("makasar", 126),
-    ("malayalam", 127),
-    ("mand", 128),
-    ("mandaic", 128),
-    ("mani", 129),
-    ("manichaean", 129),
-    ("marc", 130),
-    ("marchen", 130),
-    ("masaramgondi", 82),
-    ("medefaidrin", 131),
-    ("medf", 131),
-    ("meeteimayek", 132),
-    ("mend", 133),
-    ("mendekikakui", 133),
-    ("merc", 134),
-    ("mero", 135),
-    ("meroiticcursive", 134),
-    ("meroitichieroglyphs", 135),
-    ("miao", 136),
-    ("mlym", 127),
-    ("modi", 137),
-    ("mong", 138),
-    ("mongolian", 138),
-    ("mro", 139),
-    ("mroo", 139),
-    ("mtei", 132),
-    ("mult", 140),
-    ("multani", 140),
-    ("myanmar", 141),
-    ("mymr", 141),
-    ("nabataean", 142),
-    ("nagm", 143),
-    ("nagmundari", 143),
-    ("nand", 144),
-    ("nandinagari", 144),
-    ("narb", 145),
-    ("nbat", 142),
-    ("newa", 146),
-    ("newtailue", 147),
-    ("nko", 148),
-    ("nkoo", 148),
-    ("nshu", 149),
-    ("nushu", 149),
-    ("nyiakengpuachuehmong", 97),
-    ("ogam", 150),
-    ("ogham", 150),
-    ("olchiki", 151),
-    ("olck", 151),
-    ("oldhungarian", 98),
-    ("olditalic", 102),
-    ("oldnortharabian", 145),
-    ("oldpermic", 152),
-    ("oldpersian", 153),
-    ("oldsogdian", 154),
-    ("oldsoutharabian", 155),
-    ("oldturkic", 156),
-    ("olduyghur", 157),
-    ("olonal", 158),
-    ("onao", 158),
-    ("oriya", 159),
-    ("orkh", 156),
-    ("orya", 159),
-    ("osage", 160),
-    ("osge", 160),
-    ("osma", 161),
-    ("osmanya", 161),
-    ("ougr", 157),
-    ("pahawhhmong", 96),
-    ("palm", 162),
-    ("palmyrene", 162),
-    ("pauc", 163),
-    ("paucinhau", 163),
-    ("perm", 152),
-    ("phag", 164),
-    ("phagspa", 164),
-    ("phli", 100),
-    ("phlp", 165),
-    ("phnx", 166),
-    ("phoenician", 166),
-    ("plrd", 136),
-    ("prti", 101),
-    ("psalterpahlavi", 165),
-    ("qaac", 64),
-    ("qaai", 99),
-    ("rejang", 167),
-    ("rjng", 167),
-    ("rohg", 91),
-    ("runic", 168),
-    ("runr", 168),
-    ("samaritan", 169),
-    ("samr", 169),
-    ("sarb", 155),
-    ("saur", 170),
-    ("saurashtra", 170),
-    ("sgnw", 171),
-    ("sharada", 172),
-    ("shavian", 173),
-    ("shaw", 173),
-    ("shrd", 172),
-    ("sidd", 174),
-    ("siddham", 174),
-    ("signwriting", 171),
-    ("sind", 113),
-    ("sinh", 175),
-    ("sinhala", 175),
-    ("sogd", 176),
-    ("sogdian", 176),
-    ("sogo", 154),
-    ("sora", 177),
-    ("sorasompeng", 177),
-    ("soyo", 178),
-    ("soyombo", 178),
-    ("sund", 179),
-    ("sundanese", 179),
-    ("sunu", 180),
-    ("sunuwar", 180),
-    ("sylo", 181),
-    ("sylotinagri", 181),
-    ("syrc", 182),
-    ("syriac", 182),
-    ("tagalog", 183),
-    ("tagb", 184),
-    ("tagbanwa", 184),
-    ("taile", 185),
-    ("taitham", 115),
-    ("taiviet", 186),
-    ("takr", 187),
-    ("takri", 187),
-    ("tale", 185),
-    ("talu", 147),
-    ("tamil", 188),
-    ("taml", 188),
-    ("tang", 189),
-    ("tangsa", 190),
-    ("tangut", 189),
-    ("tavt", 186),
-    ("telu", 191),
-    ("telugu", 191),
-    ("tfng", 192),
-    ("tglg", 183),
-    ("thaa", 193),
-    ("thaana", 193),
-    ("thai", 194),
-    ("tibetan", 195),
-    ("tibt", 195),
-    ("tifinagh", 192),
-    ("tirh", 196),
-    ("tirhuta", 196),
-    ("tnsa", 190),
-    ("todhri", 197),
-    ("todr", 197),
-    ("toto", 198),
-    ("tulutigalari", 199),
-    ("tutg", 199),
-    ("ugar", 200),
-    ("ugaritic", 200),
-    ("unknown", 201),
-    ("vai", 202),
-    ("vaii", 202),
-    ("vith", 203),
-    ("vithkuqi", 203),
-    ("wancho", 204),
-    ("wara", 205),
-    ("warangciti", 205),
-    ("wcho", 204),
-    ("xpeo", 153),
-    ("xsux", 67),
-    ("yezi", 206),
-    ("yezidi", 206),
-    ("yi", 207),
-    ("yiii", 207),
-    ("zanabazarsquare", 208),
-    ("zanb", 208),
-    ("zinh", 99),
-    ("zyyy", 63),
-    ("zzzz", 201),
-];
+/// Length-prefixed string arenas, addressed by index from these offsets.
+pub const SPELLINGS: usize = 3769;
+pub const REJECTED_KEY_NAMES: usize = 4985;
 
-pub static BINARY: &[(&str, u16)] = &[
-    ("ahex", 209),
-    ("alpha", 210),
-    ("alphabetic", 210),
-    ("asciihexdigit", 209),
-    ("bidic", 211),
-    ("bidicontrol", 211),
-    ("bidim", 212),
-    ("bidimirrored", 212),
-    ("cased", 213),
-    ("caseignorable", 214),
-    ("changeswhencasefolded", 215),
-    ("changeswhencasemapped", 216),
-    ("changeswhenlowercased", 217),
-    ("changeswhentitlecased", 218),
-    ("changeswhenuppercased", 219),
-    ("ci", 214),
-    ("cwcf", 215),
-    ("cwcm", 216),
-    ("cwl", 217),
-    ("cwt", 218),
-    ("cwu", 219),
-    ("dash", 220),
-    ("defaultignorablecodepoint", 221),
-    ("dep", 222),
-    ("deprecated", 222),
-    ("di", 221),
-    ("dia", 223),
-    ("diacritic", 223),
-    ("ebase", 224),
-    ("ecomp", 225),
-    ("emod", 226),
-    ("emoji", 227),
-    ("emojicomponent", 225),
-    ("emojimodifier", 226),
-    ("emojimodifierbase", 224),
-    ("emojipresentation", 228),
-    ("epres", 228),
-    ("ext", 229),
-    ("extendedpictographic", 230),
-    ("extender", 229),
-    ("extpict", 230),
-    ("graphemebase", 231),
-    ("graphemeextend", 232),
-    ("grbase", 231),
-    ("grext", 232),
-    ("hex", 233),
-    ("hexdigit", 233),
-    ("idc", 234),
-    ("idcontinue", 234),
-    ("ideo", 235),
-    ("ideographic", 235),
-    ("ids", 236),
-    ("idsb", 237),
-    ("idsbinaryoperator", 237),
-    ("idst", 238),
-    ("idstart", 236),
-    ("idstrinaryoperator", 238),
-    ("joinc", 239),
-    ("joincontrol", 239),
-    ("loe", 240),
-    ("logicalorderexception", 240),
-    ("lower", 241),
-    ("lowercase", 241),
-    ("math", 242),
-    ("nchar", 243),
-    ("noncharactercodepoint", 243),
-    ("patsyn", 244),
-    ("patternsyntax", 244),
-    ("patternwhitespace", 245),
-    ("patws", 245),
-    ("qmark", 246),
-    ("quotationmark", 246),
-    ("radical", 247),
-    ("regionalindicator", 248),
-    ("ri", 248),
-    ("sd", 249),
-    ("sentenceterminal", 250),
-    ("softdotted", 249),
-    ("space", 251),
-    ("sterm", 250),
-    ("term", 252),
-    ("terminalpunctuation", 252),
-    ("uideo", 253),
-    ("unifiedideograph", 253),
-    ("upper", 254),
-    ("uppercase", 254),
-    ("variationselector", 255),
-    ("vs", 255),
-    ("whitespace", 251),
-    ("wspace", 251),
-    ("xidc", 256),
-    ("xidcontinue", 256),
-    ("xids", 257),
-    ("xidstart", 257),
-];
+/// Where each table's spelling ids start within [`SPELLINGS`].
+pub const GENERAL_CATEGORY_BASE: usize = 0;
+pub const SCRIPT_BASE: usize = 38;
+pub const BINARY_BASE: usize = 209;
 
-/// Canonical JS spellings, indexed by the tables above.
-pub static SPELLINGS: &[&str] = &[
-    "Other",
-    "Cased_Letter",
-    "Control",
-    "Format",
-    "Close_Punctuation",
-    "Unassigned",
-    "Private_Use",
-    "Mark",
-    "Connector_Punctuation",
-    "Surrogate",
-    "Currency_Symbol",
-    "Dash_Punctuation",
-    "Decimal_Number",
-    "Enclosing_Mark",
-    "Final_Punctuation",
-    "Initial_Punctuation",
-    "Letter",
-    "Letter_Number",
-    "Line_Separator",
-    "Lowercase_Letter",
-    "Modifier_Letter",
-    "Other_Letter",
-    "Titlecase_Letter",
-    "Uppercase_Letter",
-    "Math_Symbol",
-    "Spacing_Mark",
-    "Nonspacing_Mark",
-    "Modifier_Symbol",
-    "Number",
-    "Other_Number",
-    "Open_Punctuation",
-    "Other_Punctuation",
-    "Other_Symbol",
-    "Punctuation",
-    "Paragraph_Separator",
-    "Symbol",
-    "Separator",
-    "Space_Separator",
-    "Adlam",
-    "Caucasian_Albanian",
-    "Ahom",
-    "Anatolian_Hieroglyphs",
-    "Arabic",
-    "Armenian",
-    "Imperial_Aramaic",
-    "Avestan",
-    "Balinese",
-    "Bamum",
-    "Bassa_Vah",
-    "Batak",
-    "Bengali",
-    "Bhaiksuki",
-    "Bopomofo",
-    "Brahmi",
-    "Braille",
-    "Buginese",
-    "Buhid",
-    "Chakma",
-    "Canadian_Aboriginal",
-    "Carian",
-    "Cham",
-    "Cherokee",
-    "Chorasmian",
-    "Common",
-    "Coptic",
-    "Cypro_Minoan",
-    "Cypriot",
-    "Cuneiform",
-    "Cyrillic",
-    "Deseret",
-    "Devanagari",
-    "Dives_Akuru",
-    "Dogra",
-    "Duployan",
-    "Egyptian_Hieroglyphs",
-    "Elbasan",
-    "Elymaic",
-    "Ethiopic",
-    "Garay",
-    "Georgian",
-    "Glagolitic",
-    "Gunjala_Gondi",
-    "Masaram_Gondi",
-    "Gothic",
-    "Grantha",
-    "Greek",
-    "Gujarati",
-    "Gurung_Khema",
-    "Gurmukhi",
-    "Han",
-    "Hangul",
-    "Hanifi_Rohingya",
-    "Hanunoo",
-    "Hatran",
-    "Hebrew",
-    "Hiragana",
-    "Pahawh_Hmong",
-    "Nyiakeng_Puachue_Hmong",
-    "Old_Hungarian",
-    "Inherited",
-    "Inscriptional_Pahlavi",
-    "Inscriptional_Parthian",
-    "Old_Italic",
-    "Javanese",
-    "Kaithi",
-    "Kayah_Li",
-    "Katakana",
-    "Kannada",
-    "Kawi",
-    "Kharoshthi",
-    "Khitan_Small_Script",
-    "Khmer",
-    "Khojki",
-    "Khudawadi",
-    "Kirat_Rai",
-    "Tai_Tham",
-    "Lao",
-    "Latin",
-    "Lepcha",
-    "Limbu",
-    "Linear_A",
-    "Linear_B",
-    "Lisu",
-    "Lycian",
-    "Lydian",
-    "Mahajani",
-    "Makasar",
-    "Malayalam",
-    "Mandaic",
-    "Manichaean",
-    "Marchen",
-    "Medefaidrin",
-    "Meetei_Mayek",
-    "Mende_Kikakui",
-    "Meroitic_Cursive",
-    "Meroitic_Hieroglyphs",
-    "Miao",
-    "Modi",
-    "Mongolian",
-    "Mro",
-    "Multani",
-    "Myanmar",
-    "Nabataean",
-    "Nag_Mundari",
-    "Nandinagari",
-    "Old_North_Arabian",
-    "Newa",
-    "New_Tai_Lue",
-    "Nko",
-    "Nushu",
-    "Ogham",
-    "Ol_Chiki",
-    "Old_Permic",
-    "Old_Persian",
-    "Old_Sogdian",
-    "Old_South_Arabian",
-    "Old_Turkic",
-    "Old_Uyghur",
-    "Ol_Onal",
-    "Oriya",
-    "Osage",
-    "Osmanya",
-    "Palmyrene",
-    "Pau_Cin_Hau",
-    "Phags_Pa",
-    "Psalter_Pahlavi",
-    "Phoenician",
-    "Rejang",
-    "Runic",
-    "Samaritan",
-    "Saurashtra",
-    "SignWriting",
-    "Sharada",
-    "Shavian",
-    "Siddham",
-    "Sinhala",
-    "Sogdian",
-    "Sora_Sompeng",
-    "Soyombo",
-    "Sundanese",
-    "Sunuwar",
-    "Syloti_Nagri",
-    "Syriac",
-    "Tagalog",
-    "Tagbanwa",
-    "Tai_Le",
-    "Tai_Viet",
-    "Takri",
-    "Tamil",
-    "Tangut",
-    "Tangsa",
-    "Telugu",
-    "Tifinagh",
-    "Thaana",
-    "Thai",
-    "Tibetan",
-    "Tirhuta",
-    "Todhri",
-    "Toto",
-    "Tulu_Tigalari",
-    "Ugaritic",
-    "Unknown",
-    "Vai",
-    "Vithkuqi",
-    "Wancho",
-    "Warang_Citi",
-    "Yezidi",
-    "Yi",
-    "Zanabazar_Square",
-    "ASCII_Hex_Digit",
-    "Alphabetic",
-    "Bidi_Control",
-    "Bidi_Mirrored",
-    "Cased",
-    "Case_Ignorable",
-    "Changes_When_Casefolded",
-    "Changes_When_Casemapped",
-    "Changes_When_Lowercased",
-    "Changes_When_Titlecased",
-    "Changes_When_Uppercased",
-    "Dash",
-    "Default_Ignorable_Code_Point",
-    "Deprecated",
-    "Diacritic",
-    "Emoji_Modifier_Base",
-    "Emoji_Component",
-    "Emoji_Modifier",
-    "Emoji",
-    "Emoji_Presentation",
-    "Extender",
-    "Extended_Pictographic",
-    "Grapheme_Base",
-    "Grapheme_Extend",
-    "Hex_Digit",
-    "ID_Continue",
-    "Ideographic",
-    "ID_Start",
-    "IDS_Binary_Operator",
-    "IDS_Trinary_Operator",
-    "Join_Control",
-    "Logical_Order_Exception",
-    "Lowercase",
-    "Math",
-    "Noncharacter_Code_Point",
-    "Pattern_Syntax",
-    "Pattern_White_Space",
-    "Quotation_Mark",
-    "Radical",
-    "Regional_Indicator",
-    "Soft_Dotted",
-    "Sentence_Terminal",
-    "White_Space",
-    "Terminal_Punctuation",
-    "Unified_Ideograph",
-    "Uppercase",
-    "Variation_Selector",
-    "XID_Continue",
-    "XID_Start",
-];
+/// Long enough for the longest alias the streams reconstruct.
+pub const MAX_ALIAS_LEN: usize = 30;
 
-/// Names `regex` accepts that the JS engine has no equivalent for.
-pub static REJECTED_VALUES: &[&str] = &[
-    "graphemelink",
-    "grlink",
-    "hrkt",
-    "hyphen",
-    "idcompatmathcontinue",
-    "idcompatmathstart",
-    "idsu",
-    "idsunaryoperator",
-    "katakanaorhiragana",
-    "mcm",
-    "modifiercombiningmark",
-    "oalpha",
-    "odi",
-    "ogrext",
-    "oidc",
-    "oids",
-    "olower",
-    "omath",
-    "otheralphabetic",
-    "otherdefaultignorablecodepoint",
-    "othergraphemeextend",
-    "otheridcontinue",
-    "otheridstart",
-    "otherlowercase",
-    "othermath",
-    "otheruppercase",
-    "oupper",
-    "pcm",
-    "prependedconcatenationmark",
-];
-
-/// Bare names upstream resolves as a (non-binary) property *name* before trying category/script values, so they must keep erroring here too.
-pub static SHADOWED_BY_PROPERTY_NAME: &[&str] = &[
-];
+/// The `\p{key=value}` keys we emit, shortest spelling the engine accepts.
+pub const GENERAL_CATEGORY_KEY: &str = "gc";
+pub const SCRIPT_KEY: &str = "sc";
+pub const SCRIPT_EXTENSIONS_KEY: &str = "scx";
 
 pub const UCD_VERSION: &str = "16.0.0";
