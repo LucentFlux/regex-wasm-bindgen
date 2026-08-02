@@ -1,0 +1,688 @@
+# Conformance corpus (DESIGN.md 9.2 / 9.3).
+#
+# One declarative file, two legs. The native leg runs it against the *real*
+# `regex` crate, which machine-checks every `matches` value below -- so these
+# expectations cannot drift from upstream reality even though they are
+# hand-written. The web leg runs the same file against this crate compiled to
+# wasm and executed under Node. Together they prove
+# `us-on-web == upstream-on-native`, byte offsets included.
+#
+# Format (a small hand-parsed subset of TOML, so neither leg needs a dependency):
+#
+#   [[test]]
+#   name    = "unique-name"
+#   pattern = 'regex'
+#   haystack = 'text'
+#   matches = [[start, end], ...]        # whole-match spans, UTF-8 byte offsets
+#   captures = [[[s,e], [s,e]], ...]     # optional; -1,-1 means "did not participate"
+#   split = ["a", "b"]                   # optional
+#   replace_all = ["$0!", "result"]      # optional: [replacement, expected]
+#   case_insensitive = true              # optional builder knobs
+#   multi_line / dot_matches_new_line / swap_greed / ignore_whitespace = true
+#   unicode = false
+#   crlf = true
+#   octal = true
+#   line_terminator = 120                # a byte value
+
+# --------------------------------------------------------------- empty match
+
+[[test]]
+name = "empty-pattern"
+pattern = ''
+haystack = 'ab'
+matches = [[0, 0], [1, 1], [2, 2]]
+
+[[test]]
+name = "empty-pattern-multibyte"
+pattern = '(?:)'
+haystack = 'é1'
+matches = [[0, 0], [2, 2], [3, 3]]
+
+[[test]]
+name = "star-over-mixed"
+pattern = 'a*'
+haystack = 'xaxbx'
+matches = [[0, 0], [1, 2], [3, 3], [4, 4], [5, 5]]
+
+[[test]]
+name = "star-all-matching"
+pattern = 'a*'
+haystack = 'aaa'
+matches = [[0, 3]]
+
+[[test]]
+name = "empty-match-astral"
+pattern = 'x*'
+haystack = 'a😀b'
+matches = [[0, 0], [1, 1], [5, 5], [6, 6]]
+
+# ---------------------------------------------------------------- anchors
+
+[[test]]
+name = "multiline-caret"
+pattern = '(?m)^'
+haystack = "a\nb\r\nc d"
+matches = [[0, 0], [2, 2], [5, 5]]
+
+[[test]]
+name = "multiline-dollar"
+pattern = '(?m)$'
+haystack = "a\nb\r\nc"
+matches = [[1, 1], [4, 4], [6, 6]]
+
+[[test]]
+name = "crlf-caret"
+pattern = '(?mR)^'
+haystack = "a\nb\r\nc\rd"
+matches = [[0, 0], [2, 2], [5, 5], [7, 7]]
+
+[[test]]
+name = "crlf-dollar"
+pattern = '(?mR)$'
+haystack = "a\nb\r\nc\rd"
+matches = [[1, 1], [3, 3], [6, 6], [8, 8]]
+
+[[test]]
+name = "text-anchors-not-line-anchors"
+pattern = '\Ab\z'
+haystack = "a\nb"
+matches = []
+
+[[test]]
+name = "custom-line-terminator-caret"
+pattern = '(?m)^b'
+haystack = 'axb'
+line_terminator = 120
+matches = [[2, 3]]
+
+[[test]]
+name = "custom-line-terminator-dot"
+pattern = '.'
+haystack = 'axb'
+line_terminator = 120
+matches = [[0, 1], [2, 3]]
+
+# -------------------------------------------------------------------- dot
+
+[[test]]
+name = "dot-excludes-only-lf"
+pattern = '.'
+haystack = "a\rb\nc "
+matches = [[0, 1], [1, 2], [2, 3], [4, 5], [5, 8]]
+
+[[test]]
+name = "dot-s-flag"
+pattern = '(?s).'
+haystack = "a\nb"
+matches = [[0, 1], [1, 2], [2, 3]]
+
+[[test]]
+name = "dot-crlf"
+pattern = '(?R).'
+haystack = "a\rb\nc"
+matches = [[0, 1], [2, 3], [4, 5]]
+
+# --------------------------------------------------------- word boundaries
+
+[[test]]
+name = "word-boundary-non-ascii"
+pattern = '\b'
+haystack = 'aé ☃b'
+matches = [[0, 0], [3, 3], [7, 7], [8, 8]]
+
+[[test]]
+name = "word-boundary-ascii-mode"
+pattern = '(?-u)\b'
+haystack = 'aé b'
+matches = [[0, 0], [1, 1], [4, 4], [5, 5]]
+
+[[test]]
+name = "word-boundary-start"
+pattern = '\b{start}'
+haystack = 'ab cd'
+matches = [[0, 0], [3, 3]]
+
+[[test]]
+name = "word-boundary-end"
+pattern = '\b{end}'
+haystack = 'ab cd'
+matches = [[2, 2], [5, 5]]
+
+[[test]]
+name = "word-boundary-start-half"
+pattern = '\b{start-half}'
+haystack = 'a b'
+matches = [[0, 0], [2, 2]]
+
+[[test]]
+name = "word-boundary-angle"
+pattern = '\<\w+\>'
+haystack = 'ab cd'
+matches = [[0, 2], [3, 5]]
+
+[[test]]
+name = "not-word-boundary"
+pattern = '\B'
+haystack = 'ab cd'
+matches = [[1, 1], [4, 4]]
+
+[[test]]
+name = "word-boundary-astral"
+pattern = '\B'
+haystack = 'a😀b'
+matches = []
+
+# ------------------------------------------------------------ perl classes
+
+[[test]]
+name = "digit-is-unicode"
+pattern = '\d'
+haystack = 'a1٤'
+matches = [[1, 2], [2, 4]]
+
+[[test]]
+name = "space-excludes-bom"
+pattern = '\s'
+haystack = "a  ﻿"
+matches = [[1, 2], [2, 4]]
+
+[[test]]
+name = "word-is-unicode"
+pattern = '\w'
+haystack = "a_1́‍µⅠ"
+matches = [[0, 1], [1, 2], [2, 3], [3, 5], [5, 8], [8, 10], [10, 13]]
+
+[[test]]
+name = "ascii-mode-perl-classes"
+pattern = '(?-u)\w+'
+haystack = 'aé_1'
+matches = [[0, 1], [3, 5]]
+
+[[test]]
+name = "negated-word-class"
+pattern = '\W'
+haystack = 'a-b'
+matches = [[1, 2]]
+
+# ------------------------------------------------------------ posix classes
+
+[[test]]
+name = "posix-alpha"
+pattern = '[[:alpha:]]+'
+haystack = 'ab1cé'
+matches = [[0, 2], [3, 4]]
+
+[[test]]
+name = "posix-negated"
+pattern = '[[:^digit:]]+'
+haystack = 'a1b'
+matches = [[0, 1], [2, 3]]
+
+[[test]]
+name = "posix-punct"
+pattern = '[[:punct:]]+'
+haystack = 'a!?b'
+matches = [[1, 3]]
+
+# ------------------------------------------------------- class set algebra
+
+[[test]]
+name = "class-intersection"
+pattern = '[\w&&[a-f]]+'
+haystack = 'abcxyz def'
+matches = [[0, 3], [7, 10]]
+
+[[test]]
+name = "class-difference"
+pattern = '[a-z--[aeiou]]+'
+haystack = 'hello'
+matches = [[0, 1], [2, 4]]
+
+[[test]]
+name = "class-symmetric-difference"
+pattern = '[a-c~~b-d]+'
+haystack = 'abcd'
+matches = [[0, 1], [3, 4]]
+
+[[test]]
+name = "class-nested-union"
+pattern = '[[a][b]]+'
+haystack = 'abc'
+matches = [[0, 2]]
+
+[[test]]
+name = "class-leading-bracket-literal"
+pattern = '[]a]+'
+haystack = 'a]b'
+matches = [[0, 2]]
+
+[[test]]
+name = "class-leading-dash-literal"
+pattern = '[-a]+'
+haystack = '-ab'
+matches = [[0, 2]]
+
+[[test]]
+name = "class-negated-nested"
+pattern = '[^[a-y]]'
+haystack = 'axz'
+matches = [[2, 3]]
+
+# -------------------------------------------------------------- properties
+
+[[test]]
+name = "prop-script"
+pattern = '\p{Greek}+'
+haystack = 'abαβγ'
+matches = [[2, 8]]
+
+[[test]]
+name = "prop-script-extensions"
+pattern = '\p{scx=Katakana}+'
+haystack = 'aアイ'
+matches = [[1, 7]]
+
+[[test]]
+name = "prop-general-category"
+pattern = '\p{Lu}+'
+haystack = 'aBCd'
+matches = [[1, 3]]
+
+[[test]]
+name = "prop-negated"
+pattern = '\P{L}+'
+haystack = 'a12b'
+matches = [[1, 3]]
+
+[[test]]
+name = "prop-any"
+pattern = '\p{Any}'
+haystack = "a\n"
+matches = [[0, 1], [1, 2]]
+
+[[test]]
+name = "prop-ascii"
+pattern = '\p{ascii}+'
+haystack = 'aé b'
+matches = [[0, 1], [3, 5]]
+
+[[test]]
+name = "prop-assigned"
+pattern = '\p{Assigned}+'
+haystack = 'ab'
+matches = [[0, 2]]
+
+[[test]]
+name = "prop-loose-name-matching"
+pattern = '\p{ generalcategory = Uppercase_Letter }+'
+haystack = 'aBC'
+matches = [[1, 3]]
+
+[[test]]
+name = "prop-digit-alias"
+pattern = '\p{digit}+'
+haystack = 'a12'
+matches = [[1, 3]]
+
+# ------------------------------------------------------------ case folding
+
+[[test]]
+name = "uniform-fold-kelvin"
+pattern = '(?i)k'
+haystack = 'k K K'
+matches = [[0, 1], [2, 3], [4, 7]]
+
+[[test]]
+name = "uniform-fold-long-s"
+pattern = '(?i)s'
+haystack = 's S ſ'
+matches = [[0, 1], [2, 3], [4, 6]]
+
+[[test]]
+name = "uniform-fold-range"
+pattern = '(?i)[a-z]+'
+haystack = 'Z K ſ'
+matches = [[0, 1], [2, 5], [6, 8]]
+
+[[test]]
+name = "uniform-fold-greek"
+pattern = '(?i)σ'
+haystack = 'σ Σ ς'
+matches = [[0, 2], [3, 5], [6, 8]]
+
+[[test]]
+name = "ascii-only-fold"
+pattern = '(?i-u)k'
+haystack = 'k K K'
+matches = [[0, 1], [2, 3]]
+
+[[test]]
+name = "ascii-only-fold-range"
+pattern = '(?i-u)[a-z]+'
+haystack = 'Z K'
+matches = [[0, 1]]
+
+[[test]]
+name = "scoped-fold-prefix"
+pattern = '(?i:abc)def'
+haystack = 'ABCdef ABCDEF'
+matches = [[0, 6]]
+
+[[test]]
+name = "scoped-fold-suffix"
+pattern = 'abc(?i:def)'
+haystack = 'abcDEF'
+matches = [[0, 6]]
+
+[[test]]
+name = "scoped-fold-kelvin"
+pattern = '(?i:k)x'
+haystack = "kx Kx Kx"
+matches = [[0, 2], [3, 5], [6, 10]]
+
+[[test]]
+name = "mixed-fold-off"
+pattern = '(?i)a(?-i)b'
+haystack = 'Ab AB ab'
+matches = [[0, 2], [6, 8]]
+
+[[test]]
+name = "fold-does-not-move-word-boundary"
+pattern = '(?i)\bk\b'
+haystack = 'k K K'
+matches = [[0, 1], [2, 5], [6, 7]]
+
+[[test]]
+name = "fold-posix-lower"
+pattern = '(?i)[[:lower:]]+'
+haystack = 'AB K'
+matches = [[0, 2], [3, 6]]
+
+[[test]]
+name = "builder-case-insensitive-ascii"
+pattern = 'k'
+haystack = 'k K K'
+case_insensitive = true
+unicode = false
+matches = [[0, 1], [2, 3]]
+
+# --------------------------------------------------------------- captures
+
+[[test]]
+name = "captures-basic"
+pattern = '(\w+)\s+(\w+)'
+haystack = 'hello world'
+matches = [[0, 11]]
+captures = [[[0, 11], [0, 5], [6, 11]]]
+
+[[test]]
+name = "captures-optional-unset"
+pattern = '(a)(b)?'
+haystack = 'a'
+matches = [[0, 1]]
+captures = [[[0, 1], [0, 1], [-1, -1]]]
+
+[[test]]
+name = "captures-named"
+pattern = '(?<year>\d{4})-(?<month>\d{2})'
+haystack = '2024-07'
+matches = [[0, 7]]
+captures = [[[0, 7], [0, 4], [5, 7]]]
+
+[[test]]
+name = "captures-name-with-dot"
+pattern = '(?P<a.b>x)'
+haystack = 'x'
+matches = [[0, 1]]
+captures = [[[0, 1], [0, 1]]]
+
+[[test]]
+name = "captures-astral-offsets"
+pattern = '(😀)(b)'
+haystack = 'a😀b'
+matches = [[1, 6]]
+captures = [[[1, 6], [1, 5], [5, 6]]]
+
+[[test]]
+name = "captures-zero-repetition-elided"
+pattern = '(a){0}(b)'
+haystack = 'b'
+matches = [[0, 1]]
+captures = [[[0, 1], [-1, -1], [0, 1]]]
+
+# ------------------------------------------------------------ split/replace
+
+[[test]]
+name = "split-basic"
+pattern = ','
+haystack = 'a,b,c'
+matches = [[1, 2], [3, 4]]
+split = ["a", "b", "c"]
+
+[[test]]
+name = "split-leading-trailing-empty"
+pattern = ','
+haystack = ',a,'
+matches = [[0, 1], [2, 3]]
+split = ["", "a", ""]
+
+[[test]]
+name = "split-empty-pattern"
+pattern = ''
+haystack = 'abc'
+matches = [[0, 0], [1, 1], [2, 2], [3, 3]]
+split = ["", "a", "b", "c", ""]
+
+# `splitn` at a limit at or above the piece count used to re-emit the tail.
+[[test]]
+name = "splitn-limit-above-piece-count"
+pattern = ','
+haystack = 'a'
+matches = []
+split = ["a"]
+splitn = [2, "a"]
+
+[[test]]
+name = "splitn-limit-equals-piece-count-plus-one"
+pattern = ','
+haystack = 'a,b'
+matches = [[1, 2]]
+split = ["a", "b"]
+splitn = [3, "a", "b"]
+
+[[test]]
+name = "splitn-limit-below-piece-count"
+pattern = ','
+haystack = 'a,b,c'
+matches = [[1, 2], [3, 4]]
+split = ["a", "b", "c"]
+splitn = [2, "a", "b,c"]
+
+[[test]]
+name = "splitn-limit-one"
+pattern = ','
+haystack = 'a,b'
+matches = [[1, 2]]
+splitn = [1, "a,b"]
+
+[[test]]
+name = "splitn-limit-zero"
+pattern = ','
+haystack = 'a,b'
+matches = [[1, 2]]
+splitn = [0]
+
+[[test]]
+name = "replacen-limits"
+pattern = 'a'
+haystack = 'aaa'
+matches = [[0, 1], [1, 2], [2, 3]]
+replacen = [2, "X", "XXa"]
+
+[[test]]
+name = "replacen-zero-means-all"
+pattern = 'a'
+haystack = 'aaa'
+matches = [[0, 1], [1, 2], [2, 3]]
+replacen = [0, "X", "XXX"]
+
+[[test]]
+name = "replacen-above-match-count"
+pattern = 'a'
+haystack = 'aa'
+matches = [[0, 1], [1, 2]]
+replacen = [9, "X", "XX"]
+
+[[test]]
+name = "replacen-with-captures"
+pattern = '(\w)(\d)'
+haystack = 'a1 b2'
+matches = [[0, 2], [3, 5]]
+captures = [[[0, 2], [0, 1], [1, 2]], [[3, 5], [3, 4], [4, 5]]]
+replacen = [1, "$2$1", "1a b2"]
+
+[[test]]
+name = "replace-numbered"
+pattern = '(\w+) (\w+)'
+haystack = 'hello world'
+matches = [[0, 11]]
+replace_all = ["$2 $1", "world hello"]
+
+[[test]]
+name = "replace-named-braced"
+pattern = '(?<a>\w+)'
+haystack = 'x y'
+matches = [[0, 1], [2, 3]]
+replace_all = ["${a}${a}", "xx yy"]
+
+[[test]]
+name = "replace-dollar-escape"
+pattern = 'a'
+haystack = 'a'
+matches = [[0, 1]]
+replace_all = ["$$", "$"]
+
+[[test]]
+name = "replace-unknown-group-is-empty"
+pattern = 'a'
+haystack = 'a'
+matches = [[0, 1]]
+replace_all = ["<$nope>", "<>"]
+
+[[test]]
+name = "replace-longest-name-wins"
+pattern = '(a)'
+haystack = 'a'
+matches = [[0, 1]]
+captures = [[[0, 1], [0, 1]]]
+replace_all = ["${1}b", "ab"]
+
+# ------------------------------------------------------ escapes and octal
+
+[[test]]
+name = "hex-escapes"
+pattern = '\x41\x{42}\u{43}'
+haystack = 'ABC'
+matches = [[0, 3]]
+
+[[test]]
+name = "control-escapes"
+pattern = '\a\f\t\n\r\v'
+haystack = "\t\n\r"
+matches = [[0, 6]]
+
+[[test]]
+name = "identity-escapes"
+pattern = '\-\~\&\#\%\/'
+haystack = '-~&#%/'
+matches = [[0, 6]]
+
+[[test]]
+name = "octal-escape"
+pattern = '\101'
+haystack = 'A'
+octal = true
+matches = [[0, 1]]
+
+# ------------------------------------------------------------------ flags
+
+[[test]]
+name = "ignore-whitespace"
+pattern = "(?x) a  b # trailing comment\n c"
+haystack = 'abc'
+matches = [[0, 3]]
+
+[[test]]
+name = "ignore-whitespace-in-class"
+pattern = '(?x)[a b]+'
+haystack = 'a b'
+matches = [[0, 1], [2, 3]]
+
+[[test]]
+name = "ignore-whitespace-escaped-space"
+pattern = '(?x)a\ b'
+haystack = 'a b'
+matches = [[0, 3]]
+
+[[test]]
+name = "swap-greed"
+pattern = '(?U)a+'
+haystack = 'aaa'
+matches = [[0, 1], [1, 2], [2, 3]]
+
+[[test]]
+name = "swap-greed-explicit-lazy"
+pattern = '(?U)a+?'
+haystack = 'aaa'
+matches = [[0, 3]]
+
+[[test]]
+name = "flags-span-alternation-branches"
+pattern = 'a(?i)b|c'
+haystack = 'C'
+matches = [[0, 1]]
+
+[[test]]
+name = "flag-scope-ends-at-group"
+pattern = '(?:a(?i)b)|c'
+haystack = 'C'
+matches = []
+
+# ------------------------------------------------------------- repetition
+
+[[test]]
+name = "counted-repetition"
+pattern = 'a{2,3}'
+haystack = 'aaaa'
+matches = [[0, 3]]
+
+[[test]]
+name = "counted-repetition-exact"
+pattern = 'a{2}'
+haystack = 'aaaaa'
+matches = [[0, 2], [2, 4]]
+
+[[test]]
+name = "lazy-repetition"
+pattern = 'a+?'
+haystack = 'aaa'
+matches = [[0, 1], [1, 2], [2, 3]]
+
+[[test]]
+name = "alternation-prefers-first-branch"
+pattern = 'a|ab'
+haystack = 'ab'
+matches = [[0, 1]]
+
+[[test]]
+name = "greedy-prefers-longer"
+pattern = 'a|ab|abc'
+haystack = 'abc'
+matches = [[0, 1]]
+
+[[test]]
+name = "nested-groups"
+pattern = '((a)(b(c)))'
+haystack = 'abc'
+matches = [[0, 3]]
+captures = [[[0, 3], [0, 3], [0, 1], [1, 3], [2, 3]]]

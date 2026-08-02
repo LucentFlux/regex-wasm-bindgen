@@ -1,0 +1,44 @@
+name: Nightly differential
+
+# The long differential batch (DESIGN.md 9.4). Failing seeds are uploaded as
+# artifacts and become permanent corpus entries.
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  long-batch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Run the long batch
+        run: |
+          cargo test --release --test differential -- \
+            --seed-batch nightly --seed ${{ github.run_id }} 2>&1 | tee /tmp/differential.log
+      - name: Upload failing seeds
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: differential-failures
+          path: /tmp/differential.log
+
+  # The differential fuzzer runs the *emitted program*, not the runtime that
+  # drives it. Re-running the wasm suite here means the nightly also covers the
+  # real `Regex` API end to end rather than only the translation.
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with: { tool: "wasm-bindgen-cli@0.2.126" }
+      - run: cargo test --target wasm32-unknown-unknown --test corpus --test api_parity

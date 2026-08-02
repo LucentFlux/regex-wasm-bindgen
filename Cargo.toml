@@ -1,0 +1,69 @@
+[package]
+name = "regex-wasm-bindgen"
+version = "1.11.0"
+edition = "2021"
+rust-version = "1.77"
+license = "MIT OR Apache-2.0"
+description = """
+A drop-in replacement for the `regex` crate that re-exports `regex` on native targets and
+translates patterns into JavaScript `RegExp` programs on `wasm32-unknown-unknown`, cutting
+hundreds of KiB from web `.wasm` binaries.
+"""
+repository = "https://github.com/LucentFlux/regex-wasm-bindgen"
+documentation = "https://docs.rs/regex-wasm-bindgen"
+readme = "README.md"
+keywords = ["regex", "wasm", "web", "wasm-bindgen", "size"]
+categories = ["text-processing", "wasm"]
+exclude = ["/.github", "/ci", "/tests/js"]
+
+[features]
+default = ["js", "std", "perf", "unicode"]
+
+# Enables the web backend on wasm32-unknown-unknown. Without it, that target is a hard
+# compile_error! -- there is no native fallback there. See DESIGN.md 2.2.
+js = ["dep:wasm-bindgen", "dep:js-sys"]
+
+# Upstream passthrough features. `regex` is a target-specific dependency, so these
+# forward wherever it is active (every non-web target) and are inert on the web backend,
+# where Unicode is always fully on and there is no compiled program to size-limit.
+std = ["regex/std"]
+perf = ["regex/perf"]
+perf-backtrack = ["regex/perf-backtrack"]
+perf-cache = ["regex/perf-cache"]
+perf-dfa = ["regex/perf-dfa"]
+perf-dfa-full = ["regex/perf-dfa-full"]
+perf-inline = ["regex/perf-inline"]
+perf-literal = ["regex/perf-literal"]
+perf-onepass = ["regex/perf-onepass"]
+unicode = ["regex/unicode"]
+unicode-age = ["regex/unicode-age"]
+unicode-bool = ["regex/unicode-bool"]
+unicode-case = ["regex/unicode-case"]
+unicode-gencat = ["regex/unicode-gencat"]
+unicode-perl = ["regex/unicode-perl"]
+unicode-script = ["regex/unicode-script"]
+unicode-segment = ["regex/unicode-segment"]
+logging = ["regex/logging"]
+pattern = ["regex/pattern"]
+unstable = ["regex/unstable"]
+use_std = ["regex/use_std"]
+
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+regex = { version = "~1.11", default-features = false }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+wasm-bindgen = { version = "0.2.87", optional = true }
+js-sys = { version = "0.3.64", optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
+wasm-bindgen-test = "0.3"
+
+# The differential fuzzer (DESIGN.md 9.4) parses its own CLI arguments
+# (`-- --seed-batch smoke`), so it opts out of libtest.
+[[test]]
+name = "differential"
+harness = false
+
+[package.metadata.docs.rs]
+all-features = false
+targets = ["x86_64-unknown-linux-gnu"]
