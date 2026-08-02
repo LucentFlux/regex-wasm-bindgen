@@ -4,19 +4,21 @@ on: [push, pull_request]
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
 
 jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # `-D warnings` is passed per-clippy-invocation rather than through a
+      # workflow-level RUSTFLAGS, so it applies to this crate and not to its
+      # dependencies.
       - run: rustup component add rustfmt clippy
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets
-      - run: cargo clippy --all-targets --no-default-features
-      - run: cargo clippy --target wasm32-unknown-unknown
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --no-default-features -- -D warnings
+      - run: cargo clippy --target wasm32-unknown-unknown -- -D warnings
       # The js-less wasm build is a deliberate compile_error! (DESIGN.md 2.2).
       # Assert it stays one, rather than silently gaining a fallback.
       - name: wasm32-unknown-unknown without `js` must not build

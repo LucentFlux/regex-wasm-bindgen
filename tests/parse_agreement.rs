@@ -5,8 +5,11 @@
 //! loop. The differential fuzzer covers the same ground on generated input;
 //! this file pins the edge cases by hand.
 
-use regex_wasm_bindgen::RegexBuilder;
-use regex_wasm_bindgen::__internal::{transpile, Options};
+// Kept as a braced group rather than a bare `regex_wasm_bindgen::RegexBuilder`:
+// rustfmt versions disagree about whether `__internal` sorts before or after an
+// unbraced sibling segment, and a braced group sorts last under all of them.
+use regex_wasm_bindgen::__internal::{escape_hand_rolled, transpile, Options};
+use regex_wasm_bindgen::{escape, RegexBuilder};
 
 /// Patterns exercising the corners of the grammar, valid and invalid alike.
 const PATTERNS: &[&str] = &[
@@ -307,8 +310,8 @@ fn escape_is_byte_identical_to_upstream() {
     );
     for text in &sample {
         assert_eq!(
-            regex_wasm_bindgen::escape(text),
-            regex_wasm_bindgen::__internal::escape_hand_rolled(text),
+            escape(text),
+            escape_hand_rolled(text),
             "escape disagreed on {:?}",
             text
         );
