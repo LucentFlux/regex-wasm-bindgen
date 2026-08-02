@@ -95,7 +95,7 @@ impl Report {
             self.failures.len()
         );
         let mut by_count = self.rejected.clone();
-        by_count.sort_by(|a, b| b.1.cmp(&a.1));
+        by_count.sort_by_key(|row| std::cmp::Reverse(row.1));
         for (reason, n) in &by_count {
             println!("  {:6}  {}", n, reason);
         }
