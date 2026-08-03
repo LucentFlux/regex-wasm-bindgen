@@ -408,13 +408,16 @@ impl Ctx<'_> {
                     // walk has no business inside it.
                     continue;
                 }
+                // A dead `{0}` falls through to the catch-all: its body is
+                // deleted upstream, so there is nothing to check -- but the
+                // walk still descends into it below, exactly as before.
                 NodeKind::ZeroOrOne
                 | NodeKind::ZeroOrMore
                 | NodeKind::OneOrMore
-                | NodeKind::Range => {
-                    if !node.is_dead_repeat() {
-                        self.check_repeat(i, &node)?;
-                    }
+                | NodeKind::Range
+                    if !node.is_dead_repeat() =>
+                {
+                    self.check_repeat(i, &node)?;
                 }
                 _ => {}
             }

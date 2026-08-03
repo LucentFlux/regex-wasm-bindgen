@@ -197,10 +197,13 @@ macro_rules! tagged {
 
             /// The inverse. Payloads only ever come from `tag`, so the
             /// fallback is unreachable -- and it costs nothing, where an
-            /// `expect` would compile in a panic and its message.
+            /// `expect` would compile in a panic and its message. The assert
+            /// keeps a stale payload from silently decoding as the first
+            /// variant in the native test suite.
             pub fn from_tag(tag: u32) -> $name {
                 const ALL: &[$name] = &[$($name::$variant,)*];
                 const FIRST: $name = ALL[0];
+                debug_assert!((tag as usize) < ALL.len());
                 match ALL.get(tag as usize) {
                     Some(&kind) => kind,
                     None => FIRST,
@@ -482,12 +485,17 @@ impl Tape {
     pub fn get(&self, i: u32) -> &Node {
         // Indices only ever come from the tape itself, so this cannot miss.
         // `get` rather than `[..]` keeps the slice-index panic (and its message
-        // strings) out of the binary.
+        // strings) out of the binary; the assert makes a violated invariant
+        // fail loudly under the native test suite instead of degrading into a
+        // wrong program.
+        debug_assert!((i as usize) < self.nodes.len());
         self.nodes.get(i as usize).unwrap_or(&EMPTY_NODE)
     }
 
     /// The index of the whole pattern's root, which post-order puts last.
+    /// The parser always pushes at least one node, so the tape is never empty.
     pub fn root(&self) -> u32 {
+        debug_assert!(!self.nodes.is_empty());
         self.nodes.len() as u32 - 1
     }
 
@@ -524,6 +532,7 @@ impl Tape {
     /// The single child of a one-child kind (`Capture`, the repetitions,
     /// `Class`), which post-order puts immediately before its parent.
     pub fn only_child(&self, i: u32) -> u32 {
+        debug_assert!(self.get(i).len > 1, "leaf node has no child");
         i - 1
     }
 

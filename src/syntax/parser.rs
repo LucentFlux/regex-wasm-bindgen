@@ -490,7 +490,7 @@ impl<'p> Parser<'p> {
                 self.tape.leaf(node);
                 return;
             }
-            Prim::Perl { .. } | Prim::Prop { .. } => self.push_class_item(prim, flags),
+            Prim::Perl { .. } | Prim::Prop { .. } => self.push_class_item(prim, flags, span),
         }
         let union = self.node(NodeKind::Union, flags, span).a(1);
         self.tape.push(mark, union);
@@ -1105,11 +1105,14 @@ impl<'p> Parser<'p> {
     fn parse_class_range(&mut self, flags: &Flags) -> Result<(), Error> {
         let start = self.offset();
         let first = self.parse_class_item(flags)?;
+        // Taken before `skip_space`, so under `x` mode the span covers the
+        // item's own text, not the whitespace after it.
+        let first_span = self.span_from(start);
         self.skip_space(flags);
         let is_range =
             self.peek() == Some('-') && !matches!(self.peek_at(1), Some(']') | Some('-') | None);
         if !is_range {
-            self.push_class_item(first, flags);
+            self.push_class_item(first, flags, first_span);
             return Ok(());
         }
         self.bump(); // '-'
@@ -1132,14 +1135,15 @@ impl<'p> Parser<'p> {
         Ok(())
     }
 
-    /// Appends the node for one class item. Assertions never reach here --
-    /// `parse_class_item` rejects them, and `push_prim` handles them itself --
-    /// so the arm folds into the literal one rather than costing a panic.
-    fn push_class_item(&mut self, prim: Prim, flags: &Flags) {
-        let here = self.span_here();
+    /// Appends the node for one class item, at `span` (the item's own text;
+    /// a `Prop` keeps the span it recorded for itself). Assertions never reach
+    /// here -- `parse_class_item` rejects them, and `push_prim` handles them
+    /// itself -- so the arm folds into the literal one rather than costing a
+    /// panic.
+    fn push_class_item(&mut self, prim: Prim, flags: &Flags, span: Span) {
         let node = match prim {
             Prim::Perl { kind, negated } => self
-                .node(NodeKind::Perl, flags, here)
+                .node(NodeKind::Perl, flags, span)
                 .a(kind.tag())
                 .info(if negated { NEGATED } else { 0 }),
             Prim::Prop {
@@ -1152,9 +1156,9 @@ impl<'p> Parser<'p> {
                 .a(aux)
                 .info(if negated { NEGATED } else { 0 } | if has_key { HAS_KEY } else { 0 }),
             Prim::Literal(c) | Prim::ByteLiteral(c) => {
-                self.node(NodeKind::ClassLiteral, flags, here).a(c as u32)
+                self.node(NodeKind::ClassLiteral, flags, span).a(c as u32)
             }
-            Prim::Assertion(_) => self.node(NodeKind::ClassLiteral, flags, here),
+            Prim::Assertion(_) => self.node(NodeKind::ClassLiteral, flags, span),
         };
         self.tape.leaf(node);
     }
