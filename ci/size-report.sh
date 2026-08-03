@@ -21,7 +21,7 @@ BUDGET_KIB=50
 # the baseline build itself costs varies with the toolchain (measured: 5 KB on
 # one rustc, 16 KB on another), which moves "added" by ~11 KiB without anything
 # in this crate changing. The total moved by 0.5% across the same two.
-CEILING_KIB=85
+CEILING_KIB=83
 
 # Symbols whose presence means the formatting machinery is back in the binary.
 #

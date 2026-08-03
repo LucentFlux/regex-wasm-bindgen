@@ -5,24 +5,39 @@
 //! accepts and rejects -- `tests/parse_agreement.rs` pins that against the real
 //! crate on native.
 //!
-//! Inline flags are resolved here rather than kept in the tree: `(?i)` mutates
+//! Inline flags are resolved here rather than kept in the tape: `(?i)` mutates
 //! the flag set for the remainder of the enclosing group (later alternation
 //! branches included, matching upstream), and every node records the effective
 //! flags at its position.
+//!
+//! # Shape
+//!
+//! Recursive descent, appending to a post-order [`Tape`]: a production records
+//! [`Tape::mark`] on the way in, lets its children append themselves, and then
+//! pushes its own node, which closes the subtree. Nothing is returned but
+//! "did this produce a node", so no production allocates and no `Box` is ever
+//! taken.
+//!
+//! Nothing here builds a `String` either. Group names, POSIX class names and
+//! word-boundary names are all contiguous in the pattern, so they stay spans;
+//! `{m,n}` bounds accumulate into a `u32` as they are read; and a `\p{...}`
+//! body -- the one piece `x` mode can interleave whitespace and comments into,
+//! so the one piece that is *not* contiguous -- is appended to the tape's own
+//! scratch and split there.
 
-use alloc::boxed::Box;
-use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::syntax::ast::*;
 use crate::syntax::error::{Error, ErrorCode};
+use crate::syntax::options::{Flags, Options};
+use crate::syntax::tape::*;
 
 pub struct Parsed {
-    pub ast: Ast,
-    /// Indexed by capture-group number; slot 0 is the implicit whole-match
-    /// group and is always `None`.
-    pub capture_names: Vec<Option<String>>,
+    pub tape: Tape,
+    /// Indexed by capture-group number: the span of each group's name in the
+    /// pattern, empty for the unnamed ones. Slot 0 is the implicit whole-match
+    /// group and is always empty.
+    pub capture_names: Vec<Span>,
 }
 
 pub fn parse(pattern: &str, opts: &Options) -> Result<Parsed, Error> {
@@ -31,6 +46,7 @@ pub fn parse(pattern: &str, opts: &Options) -> Result<Parsed, Error> {
 
 /// The primitive an escape sequence denotes, before we know whether we are
 /// inside a character class (where assertions are illegal).
+#[derive(Clone, Copy)]
 enum Prim {
     Literal(char),
     /// `\xHH`: upstream reads this as a raw byte, not a character.
@@ -39,20 +55,26 @@ enum Prim {
         kind: PerlKind,
         negated: bool,
     },
-    Prop(Prop),
+    Prop {
+        aux: u32,
+        negated: bool,
+        has_key: bool,
+        span: Span,
+    },
     Assertion(AssertionKind),
 }
 
 struct Parser<'p> {
     pattern: &'p str,
     /// Byte offset into `pattern`, always on a character boundary. A cursor
-    /// rather than a materialised `Vec<(usize, char)>`: the spans the AST wants
-    /// are byte offsets anyway, so the index was only ever a detour through an
-    /// O(pattern) allocation and the `char_indices` iterator monos.
+    /// rather than a materialised `Vec<(usize, char)>`: the spans the tape
+    /// wants are byte offsets anyway, so the index was only ever a detour
+    /// through an O(pattern) allocation and the `char_indices` iterator monos.
     pos: usize,
     opts: Options,
+    tape: Tape,
     capture_index: u32,
-    capture_names: Vec<Option<String>>,
+    capture_names: Vec<Span>,
     depth: u32,
 }
 
@@ -62,8 +84,10 @@ impl<'p> Parser<'p> {
             pattern,
             pos: 0,
             opts: opts.clone(),
+            tape: Tape::new(),
             capture_index: 0,
-            capture_names: vec![None],
+            // Slot 0 is the implicit whole-match group, which is never named.
+            capture_names: vec![Span::default()],
             depth: 0,
         }
     }
@@ -88,6 +112,12 @@ impl<'p> Parser<'p> {
     /// Byte offset of the cursor (end of pattern at EOF).
     fn offset(&self) -> usize {
         self.pos
+    }
+
+    /// The pattern text between two byte offsets, both of which always come
+    /// from the cursor and so are always on boundaries.
+    fn slice(&self, start: usize, end: usize) -> &'p str {
+        self.pattern.get(start..end).unwrap_or("")
     }
 
     fn bump(&mut self) -> Option<char> {
@@ -160,38 +190,51 @@ impl<'p> Parser<'p> {
         Ok(())
     }
 
+    // ------------------------------------------------------------------ tape
+
+    fn node(&self, kind: NodeKind, flags: &Flags, span: Span) -> Node {
+        Node::new(kind, NodeFlags::new(flags), span)
+    }
+
     // ----------------------------------------------------------------- entry
 
     fn parse(mut self) -> Result<Parsed, Error> {
         let mut flags = self.opts.flags;
-        let ast = self.parse_alternate(&mut flags)?;
+        self.parse_alternate(&mut flags)?;
         if self.peek().is_some() {
             // The only way to stop early is an unmatched `)`.
             return self.err(self.span_here(), ErrorCode::UnopenedGroup);
         }
         Ok(Parsed {
-            ast,
+            tape: self.tape,
             capture_names: self.capture_names,
         })
     }
 
-    fn parse_alternate(&mut self, flags: &mut Flags) -> Result<Ast, Error> {
-        let mut branches = Vec::new();
+    fn parse_alternate(&mut self, flags: &mut Flags) -> Result<(), Error> {
+        let mark = self.tape.mark();
+        let start = self.offset();
+        let mut branches = 0u32;
         loop {
-            branches.push(self.parse_concat(flags)?);
+            self.parse_concat(flags)?;
+            branches += 1;
             if !self.eat('|') {
                 break;
             }
         }
-        Ok(if branches.len() == 1 {
-            branches.pop().unwrap()
-        } else {
-            Ast::Alternate(branches)
-        })
+        if branches > 1 {
+            let node = self
+                .node(NodeKind::Alternate, flags, self.span_from(start))
+                .a(branches);
+            self.tape.push(mark, node);
+        }
+        Ok(())
     }
 
-    fn parse_concat(&mut self, flags: &mut Flags) -> Result<Ast, Error> {
-        let mut items: Vec<Ast> = Vec::new();
+    fn parse_concat(&mut self, flags: &mut Flags) -> Result<(), Error> {
+        let mark = self.tape.mark();
+        let start = self.offset();
+        let mut items = 0u32;
         loop {
             self.skip_space(flags);
             let c = match self.peek() {
@@ -200,66 +243,65 @@ impl<'p> Parser<'p> {
             };
             match c {
                 '|' | ')' => break,
-                '*' | '+' | '?' => {
-                    return self.err(self.span_here(), ErrorCode::RepetitionMissingExpression)
-                }
                 // A `{` reaching the top of this loop has nothing before it to
                 // repeat -- `parse_repeat_suffix` would have eaten it
                 // otherwise. Upstream treats that as an error rather than as a
                 // literal brace, and so does a bare `(?i){2}`.
-                '{' => return self.err(self.span_here(), ErrorCode::RepetitionMissingExpression),
+                '*' | '+' | '?' | '{' => {
+                    return self.err(self.span_here(), ErrorCode::RepetitionMissingExpression)
+                }
                 _ => {}
             }
-            let start = self.offset();
-            match self.parse_atom(flags)? {
-                // A bare `(?i)` directive contributes no node; it has already
-                // rewritten `flags` for everything that follows.
-                None => continue,
-                Some(ast) => {
-                    let ast = self.parse_repeat_suffix(ast, start, flags)?;
-                    items.push(ast);
-                }
+            let atom_mark = self.tape.mark();
+            let atom_start = self.offset();
+            // A bare `(?i)` directive contributes no node; it has already
+            // rewritten `flags` for everything that follows.
+            if self.parse_atom(flags)? {
+                self.parse_repeat_suffix(atom_mark, atom_start, flags)?;
+                items += 1;
             }
         }
-        Ok(match items.len() {
-            0 => Ast::Empty,
-            1 => items.pop().unwrap(),
-            _ => Ast::Concat(items),
-        })
+        match items {
+            0 => {
+                let node = self.node(NodeKind::Empty, flags, self.span_from(start));
+                self.tape.leaf(node);
+            }
+            1 => {}
+            n => {
+                let node = self
+                    .node(NodeKind::Concat, flags, self.span_from(start))
+                    .a(n);
+                self.tape.push(mark, node);
+            }
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------ repetition
 
     /// Stacked quantifiers (`a`, then `?`, then `?`, ...) nest just like groups
-    /// do, so each one spends a level of the nesting budget. Without this,
-    /// `a` followed by thousands of `?`s is accepted where upstream rejects it,
-    /// and the deep `Ast` chain then overflows the stack in the recursive
-    /// analyze/emit/`Drop` passes -- an unrecoverable trap in wasm, reachable
-    /// from an attacker-controlled pattern.
-    fn parse_repeat_suffix(&mut self, ast: Ast, start: usize, flags: &Flags) -> Result<Ast, Error> {
+    /// do in upstream's tree, so each one spends a level of the nesting budget.
+    /// Without this, `a` followed by thousands of `?`s is accepted where
+    /// upstream rejects it.
+    fn parse_repeat_suffix(&mut self, mark: u32, start: usize, flags: &Flags) -> Result<(), Error> {
         let base = self.depth;
-        let out = self.parse_repeat_chain(ast, start, flags);
+        let out = self.parse_repeat_chain(mark, start, flags);
         // The chain ends with this atom, so release its levels before the next
         // one: `a*b*c*` is three atoms side by side, not three levels deep.
         self.depth = base;
         out
     }
 
-    fn parse_repeat_chain(
-        &mut self,
-        mut ast: Ast,
-        start: usize,
-        flags: &Flags,
-    ) -> Result<Ast, Error> {
+    fn parse_repeat_chain(&mut self, mark: u32, start: usize, flags: &Flags) -> Result<(), Error> {
         loop {
             self.skip_space(flags);
             let kind = match self.peek() {
-                Some('?') => RepeatKind::ZeroOrOne,
-                Some('*') => RepeatKind::ZeroOrMore,
-                Some('+') => RepeatKind::OneOrMore,
+                Some('?') => NodeKind::ZeroOrOne,
+                Some('*') => NodeKind::ZeroOrMore,
+                Some('+') => NodeKind::OneOrMore,
                 Some('{') => {
                     self.enter(self.span_here())?;
-                    ast = self.parse_counted_repetition(ast, flags)?;
+                    self.parse_counted_repetition(mark, flags)?;
                     continue;
                 }
                 _ => break,
@@ -267,14 +309,12 @@ impl<'p> Parser<'p> {
             self.enter(self.span_here())?;
             self.bump();
             let greedy = self.parse_greedy(flags);
-            ast = Ast::Repeat(Repeat {
-                kind,
-                greedy,
-                ast: Box::new(ast),
-                span: self.span_from(start),
-            });
+            let node = self
+                .node(kind, flags, self.span_from(start))
+                .info(if greedy { GREEDY } else { 0 });
+            self.tape.push(mark, node);
         }
-        Ok(ast)
+        Ok(())
     }
 
     /// `?` after a quantifier makes it lazy; `(?U)` swaps the default.
@@ -291,66 +331,69 @@ impl<'p> Parser<'p> {
         greedy
     }
 
-    fn parse_counted_repetition(&mut self, ast: Ast, flags: &Flags) -> Result<Ast, Error> {
+    fn parse_counted_repetition(&mut self, mark: u32, flags: &Flags) -> Result<(), Error> {
         let start = self.offset();
-        debug_assert_eq!(self.peek(), Some('{'));
-        if matches!(ast, Ast::Empty) {
+        debug_assert!(self.peek() == Some('{'));
+        if self.tape.last_kind() == NodeKind::Empty {
             return self.err(self.span_here(), ErrorCode::RepetitionMissingExpression);
         }
         self.bump();
         self.skip_space(flags);
-        let min = self.parse_decimal(flags, start)?;
+        let first = self.parse_decimal(flags, start)?;
         self.skip_space(flags);
-        let kind = if self.eat(',') {
+        let (min, max) = if self.eat(',') {
             self.skip_space(flags);
             if self.peek() == Some('}') {
-                RepeatKind::Range {
-                    min: self.require_decimal(min, start)?,
-                    max: None,
-                }
+                (self.require_decimal(first, start)?, None)
             } else {
-                let max = self.parse_decimal(flags, start)?;
-                RepeatKind::Range {
-                    min: self.require_decimal(min, start)?,
-                    max: Some(self.require_decimal(max, start)?),
-                }
+                let second = self.parse_decimal(flags, start)?;
+                (
+                    self.require_decimal(first, start)?,
+                    Some(self.require_decimal(second, start)?),
+                )
             }
         } else {
-            let n = self.require_decimal(min, start)?;
-            RepeatKind::Range {
-                min: n,
-                max: Some(n),
-            }
+            let n = self.require_decimal(first, start)?;
+            (n, Some(n))
         };
         self.skip_space(flags);
         if !self.eat('}') {
             return self.err(self.span_from(start), ErrorCode::UnclosedCountedRepetition);
         }
-        if let RepeatKind::Range {
-            min,
-            max: Some(max),
-        } = kind
-        {
+        if let Some(max) = max {
             if min > max {
                 return self.err(self.span_from(start), ErrorCode::RepetitionCountOutOfOrder);
             }
         }
         let greedy = self.parse_greedy(flags);
-        Ok(Ast::Repeat(Repeat {
-            kind,
-            greedy,
-            ast: Box::new(ast),
-            span: self.span_from(start),
-        }))
+        let node = self
+            .node(NodeKind::Range, flags, self.span_from(start))
+            .a(min)
+            .b(max.unwrap_or(0))
+            .info(if greedy { GREEDY } else { 0 } | if max.is_some() { HAS_MAX } else { 0 });
+        self.tape.push(mark, node);
+        Ok(())
     }
 
+    /// The bound accumulates as it is read rather than into a digit buffer, but
+    /// an overflow is still reported only once the whole run has been consumed:
+    /// the error's span covers every digit written, however many that is.
     fn parse_decimal(&mut self, flags: &Flags, start: usize) -> Result<Option<u32>, Error> {
-        let mut digits = String::new();
+        let mut value: u32 = 0;
+        let mut any = false;
+        let mut overflow = false;
         loop {
             self.skip_space(flags);
             match self.peek() {
                 Some(c) if c.is_ascii_digit() => {
-                    digits.push(c);
+                    match value
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(c as u32 - '0' as u32))
+                    {
+                        Some(v) => value = v,
+                        None => overflow = true,
+                    }
+                    any = true;
                     self.bump();
                 }
                 None => {
@@ -359,13 +402,10 @@ impl<'p> Parser<'p> {
                 _ => break,
             }
         }
-        if digits.is_empty() {
-            return Ok(None);
+        if overflow {
+            return self.err(self.span_from(start), ErrorCode::DecimalTooLarge);
         }
-        match digits.parse::<u32>() {
-            Ok(n) => Ok(Some(n)),
-            Err(_) => self.err(self.span_from(start), ErrorCode::DecimalTooLarge),
-        }
+        Ok(if any { Some(value) } else { None })
     }
 
     fn require_decimal(&self, value: Option<u32>, start: usize) -> Result<u32, Error> {
@@ -377,91 +417,90 @@ impl<'p> Parser<'p> {
 
     // ------------------------------------------------------------------ atom
 
-    fn parse_atom(&mut self, flags: &mut Flags) -> Result<Option<Ast>, Error> {
+    /// Parses one atom, reporting whether it produced a node. Only a bare
+    /// `(?flags)` directive does not.
+    fn parse_atom(&mut self, flags: &mut Flags) -> Result<bool, Error> {
         let start = self.offset();
-        let c = self.peek().expect("parse_atom at EOF");
+        let c = match self.peek() {
+            Some(c) => c,
+            // Unreachable: the caller breaks at EOF. Returning rather than
+            // panicking keeps the message out of the binary.
+            None => return Ok(false),
+        };
         match c {
             '(' => self.parse_group(flags),
             '[' => {
-                let set = self.parse_class(*flags)?;
-                Ok(Some(Ast::Class(ClassNode {
-                    set,
-                    flags: *flags,
-                    span: self.span_from(start),
-                })))
+                self.parse_class(*flags)?;
+                Ok(true)
             }
             '.' => {
                 self.bump();
-                Ok(Some(Ast::Dot(Dot {
-                    flags: *flags,
-                    span: self.span_from(start),
-                })))
+                let node = self.node(NodeKind::Dot, flags, self.span_from(start));
+                self.tape.leaf(node);
+                Ok(true)
             }
-            '^' => {
+            '^' | '$' => {
                 self.bump();
-                Ok(Some(Ast::Assertion(Assertion {
-                    kind: AssertionKind::Caret,
-                    flags: *flags,
-                    span: self.span_from(start),
-                })))
-            }
-            '$' => {
-                self.bump();
-                Ok(Some(Ast::Assertion(Assertion {
-                    kind: AssertionKind::Dollar,
-                    flags: *flags,
-                    span: self.span_from(start),
-                })))
+                let kind = if c == '^' {
+                    AssertionKind::Caret
+                } else {
+                    AssertionKind::Dollar
+                };
+                let node = self
+                    .node(NodeKind::Assertion, flags, self.span_from(start))
+                    .a(kind.tag());
+                self.tape.leaf(node);
+                Ok(true)
             }
             '\\' => {
                 let prim = self.parse_escape(flags)?;
                 let span = self.span_from(start);
-                let byte_escape = matches!(prim, Prim::ByteLiteral(_));
-                Ok(Some(match prim {
-                    Prim::Literal(ch) | Prim::ByteLiteral(ch) => Ast::Literal(Literal {
-                        ch,
-                        flags: *flags,
-                        span,
-                        byte_escape,
-                    }),
-                    Prim::Assertion(kind) => Ast::Assertion(Assertion {
-                        kind,
-                        flags: *flags,
-                        span,
-                    }),
-                    Prim::Perl { kind, negated } => Ast::Class(ClassNode {
-                        set: ClassSet {
-                            negated: false,
-                            kind: ClassSetKind::Union(vec![ClassItem::Perl { kind, negated }]),
-                        },
-                        flags: *flags,
-                        span,
-                    }),
-                    Prim::Prop(prop) => Ast::Class(ClassNode {
-                        set: ClassSet {
-                            negated: false,
-                            kind: ClassSetKind::Union(vec![ClassItem::Prop(prop)]),
-                        },
-                        flags: *flags,
-                        span,
-                    }),
-                }))
+                self.push_prim(prim, flags, span);
+                Ok(true)
             }
             _ => {
                 self.bump();
-                Ok(Some(Ast::Literal(Literal {
-                    ch: c,
-                    flags: *flags,
-                    span: self.span_from(start),
-                    byte_escape: false,
-                })))
+                let node = self
+                    .node(NodeKind::Literal, flags, self.span_from(start))
+                    .a(c as u32);
+                self.tape.leaf(node);
+                Ok(true)
             }
         }
     }
 
+    /// An escape used *outside* a character class. `\d` and `\p{...}` become
+    /// one-item classes, which is what they are.
+    fn push_prim(&mut self, prim: Prim, flags: &Flags, span: Span) {
+        let mark = self.tape.mark();
+        match prim {
+            Prim::Literal(ch) | Prim::ByteLiteral(ch) => {
+                let node = self.node(NodeKind::Literal, flags, span).a(ch as u32).info(
+                    if matches!(prim, Prim::ByteLiteral(_)) {
+                        BYTE_ESCAPE
+                    } else {
+                        0
+                    },
+                );
+                self.tape.leaf(node);
+                return;
+            }
+            Prim::Assertion(kind) => {
+                let node = self.node(NodeKind::Assertion, flags, span).a(kind.tag());
+                self.tape.leaf(node);
+                return;
+            }
+            Prim::Perl { .. } | Prim::Prop { .. } => self.push_class_item(prim, flags, span),
+        }
+        let union = self.node(NodeKind::Union, flags, span).a(1);
+        self.tape.push(mark, union);
+        let class = self.node(NodeKind::Class, flags, span);
+        self.tape.push(mark, class);
+    }
+
     // ----------------------------------------------------------------- group
 
-    fn parse_group(&mut self, outer_flags: &mut Flags) -> Result<Option<Ast>, Error> {
+    fn parse_group(&mut self, outer_flags: &mut Flags) -> Result<bool, Error> {
         let start = self.offset();
         self.bump(); // '('
         self.enter(self.span_from(start))?;
@@ -470,20 +509,11 @@ impl<'p> Parser<'p> {
         result
     }
 
-    fn parse_group_body(
-        &mut self,
-        outer_flags: &mut Flags,
-        start: usize,
-    ) -> Result<Option<Ast>, Error> {
+    fn parse_group_body(&mut self, outer_flags: &mut Flags, start: usize) -> Result<bool, Error> {
         if self.peek() != Some('?') {
-            let index = self.next_capture(None, Span::new(start, start))?;
-            let mut inner = *outer_flags;
-            let ast = self.parse_alternate(&mut inner)?;
-            self.expect_group_close(start)?;
-            return Ok(Some(Ast::Group(Group {
-                kind: GroupKind::Capture { index },
-                ast: Box::new(ast),
-            })));
+            let index = self.next_capture(Span::default(), Span::new(start, start))?;
+            self.parse_capture_body(outer_flags, start, index)?;
+            return Ok(true);
         }
         self.bump(); // '?'
         match self.peek() {
@@ -504,57 +534,62 @@ impl<'p> Parser<'p> {
         }
     }
 
-    fn parse_named_group(
+    /// The `(...)` after the group's introducer, plus the `Capture` node.
+    fn parse_capture_body(
         &mut self,
-        outer_flags: &mut Flags,
+        outer_flags: &Flags,
         start: usize,
-    ) -> Result<Option<Ast>, Error> {
-        debug_assert_eq!(self.peek(), Some('<'));
+        index: u32,
+    ) -> Result<(), Error> {
+        let mark = self.tape.mark();
+        let mut inner = *outer_flags;
+        self.parse_alternate(&mut inner)?;
+        self.expect_group_close(start)?;
+        let node = self
+            .node(NodeKind::Capture, outer_flags, self.span_from(start))
+            .a(index);
+        self.tape.push(mark, node);
+        Ok(())
+    }
+
+    fn parse_named_group(&mut self, outer_flags: &mut Flags, start: usize) -> Result<bool, Error> {
+        debug_assert!(self.peek() == Some('<'));
         self.bump();
         let name_start = self.offset();
-        let mut name = String::new();
+        let name_end;
         loop {
             match self.peek() {
                 None => return self.err(self.span_from(start), ErrorCode::UnclosedCaptureName),
                 Some('>') => {
+                    name_end = self.offset();
                     self.bump();
                     break;
                 }
                 Some(c) => {
-                    if !is_capture_char(c, name.is_empty()) {
+                    if !is_capture_char(c, self.offset() == name_start) {
                         return self.err(self.span_here(), ErrorCode::InvalidCaptureChar);
                     }
-                    name.push(c);
                     self.bump();
                 }
             }
         }
-        if name.is_empty() {
+        if name_end == name_start {
             return self.err(
                 Span::new(name_start, self.offset()),
                 ErrorCode::EmptyCaptureName,
             );
         }
-        let name_span = Span::new(name_start, self.offset());
-        let index = self.next_capture(Some(name), name_span)?;
-        let mut inner = *outer_flags;
-        let ast = self.parse_alternate(&mut inner)?;
-        self.expect_group_close(start)?;
-        Ok(Some(Ast::Group(Group {
-            kind: GroupKind::Capture { index },
-            ast: Box::new(ast),
-        })))
+        let name = Span::new(name_start, name_end);
+        let index = self.next_capture(name, Span::new(name_start, self.offset()))?;
+        self.parse_capture_body(outer_flags, start, index)?;
+        Ok(true)
     }
 
     /// `(?flags)` (a directive) or `(?flags:...)` / `(?:...)` (a scoped group).
-    fn parse_flag_group(
-        &mut self,
-        outer_flags: &mut Flags,
-        start: usize,
-    ) -> Result<Option<Ast>, Error> {
+    fn parse_flag_group(&mut self, outer_flags: &mut Flags, start: usize) -> Result<bool, Error> {
         let mut flags = *outer_flags;
         let mut negating = false;
-        let mut seen: Vec<char> = Vec::new();
+        let mut seen: u8 = 0;
         let mut negated_any = false;
         loop {
             let c = match self.peek() {
@@ -572,20 +607,20 @@ impl<'p> Parser<'p> {
                     self.bump();
                 }
                 _ => {
-                    let slot: &mut bool = match c {
-                        'i' => &mut flags.case_insensitive,
-                        'm' => &mut flags.multi_line,
-                        's' => &mut flags.dot_matches_new_line,
-                        'U' => &mut flags.swap_greed,
-                        'u' => &mut flags.unicode,
-                        'x' => &mut flags.ignore_whitespace,
-                        'R' => &mut flags.crlf,
+                    let (bit, slot): (u8, &mut bool) = match c {
+                        'i' => (1 << 0, &mut flags.case_insensitive),
+                        'm' => (1 << 1, &mut flags.multi_line),
+                        's' => (1 << 2, &mut flags.dot_matches_new_line),
+                        'U' => (1 << 3, &mut flags.swap_greed),
+                        'u' => (1 << 4, &mut flags.unicode),
+                        'x' => (1 << 5, &mut flags.ignore_whitespace),
+                        'R' => (1 << 6, &mut flags.crlf),
                         _ => return self.err(self.span_here(), ErrorCode::UnrecognizedFlag),
                     };
-                    if seen.contains(&c) {
+                    if seen & bit != 0 {
                         return self.err(self.span_here(), ErrorCode::DuplicateFlag);
                     }
-                    seen.push(c);
+                    seen |= bit;
                     *slot = !negating;
                     negated_any = negated_any || negating;
                     self.bump();
@@ -596,7 +631,7 @@ impl<'p> Parser<'p> {
             return self.err(self.span_here(), ErrorCode::DanglingFlagNegation);
         }
         if self.eat(')') {
-            if seen.is_empty() {
+            if seen == 0 {
                 // `(?)` has nothing to say.
                 return self.err(
                     self.span_from(start),
@@ -604,17 +639,17 @@ impl<'p> Parser<'p> {
                 );
             }
             *outer_flags = flags;
-            return Ok(None);
+            return Ok(false);
         }
-        debug_assert_eq!(self.peek(), Some(':'));
+        debug_assert!(self.peek() == Some(':'));
         self.bump();
+        let mark = self.tape.mark();
         let mut inner = flags;
-        let ast = self.parse_alternate(&mut inner)?;
+        self.parse_alternate(&mut inner)?;
         self.expect_group_close(start)?;
-        Ok(Some(Ast::Group(Group {
-            kind: GroupKind::NonCapturing,
-            ast: Box::new(ast),
-        })))
+        let node = self.node(NodeKind::NonCapturing, &flags, self.span_from(start));
+        self.tape.push(mark, node);
+        Ok(true)
     }
 
     fn expect_group_close(&mut self, start: usize) -> Result<(), Error> {
@@ -624,9 +659,15 @@ impl<'p> Parser<'p> {
         Ok(())
     }
 
-    fn next_capture(&mut self, name: Option<String>, span: Span) -> Result<u32, Error> {
-        if let Some(ref n) = name {
-            if self.capture_names.iter().flatten().any(|e| e == n) {
+    /// `name` is the span of the group's name, empty for an unnamed group.
+    fn next_capture(&mut self, name: Span, span: Span) -> Result<u32, Error> {
+        if !name.is_empty() {
+            let text = self.slice(name.start as usize, name.end as usize);
+            let clash = self
+                .capture_names
+                .iter()
+                .any(|s| !s.is_empty() && self.slice(s.start as usize, s.end as usize) == text);
+            if clash {
                 return self.err(span, ErrorCode::DuplicateCaptureName);
             }
         }
@@ -639,7 +680,7 @@ impl<'p> Parser<'p> {
 
     fn parse_escape(&mut self, flags: &Flags) -> Result<Prim, Error> {
         let start = self.offset();
-        debug_assert_eq!(self.peek(), Some('\\'));
+        debug_assert!(self.peek() == Some('\\'));
         self.bump();
         let c = match self.peek() {
             None => return self.err(self.span_from(start), ErrorCode::IncompleteEscape),
@@ -668,7 +709,7 @@ impl<'p> Parser<'p> {
                     Prim::Literal(ch)
                 });
             }
-            'p' | 'P' => return Ok(Prim::Prop(self.parse_prop(flags, start)?)),
+            'p' | 'P' => return self.parse_prop(flags, start),
             'd' | 'D' | 's' | 'S' | 'w' | 'W' => {
                 self.bump();
                 let kind = match c.to_ascii_lowercase() {
@@ -719,18 +760,23 @@ impl<'p> Parser<'p> {
         }
         let brace = self.pos;
         self.bump();
-        let mut name = String::new();
+        let name_start = self.offset();
+        let name_end;
         loop {
+            let at = self.offset();
             match self.bump() {
                 None => {
                     self.pos = brace;
                     return self.err(self.span_from(start), ErrorCode::UnclosedWordBoundary);
                 }
-                Some('}') => break,
-                Some(c) => name.push(c),
+                Some('}') => {
+                    name_end = at;
+                    break;
+                }
+                Some(_) => {}
             }
         }
-        Ok(match name.as_str() {
+        Ok(match self.slice(name_start, name_end) {
             "start" => AssertionKind::WordStart,
             "end" => AssertionKind::WordEnd,
             "start-half" => AssertionKind::WordStartHalf,
@@ -745,7 +791,7 @@ impl<'p> Parser<'p> {
         while digits < 3 {
             match self.peek() {
                 Some(c) if ('0'..='7').contains(&c) => {
-                    value = value * 8 + c.to_digit(8).unwrap();
+                    value = value * 8 + (c as u32 - '0' as u32);
                     self.bump();
                     digits += 1;
                 }
@@ -753,13 +799,13 @@ impl<'p> Parser<'p> {
             }
         }
         // At most 0o777, always a valid scalar value.
-        char::from_u32(value).expect("octal escape is always <= 0o777")
+        char::from_u32(value).unwrap_or('\0')
     }
 
     /// Returns the character, plus whether it was written in the fixed
     /// two-digit `\xHH` form that upstream treats as a raw byte.
     fn parse_hex(&mut self, flags: &Flags, start: usize) -> Result<(char, bool), Error> {
-        let kind = self.bump().expect("hex escape introducer");
+        let kind = self.bump().unwrap_or('x');
         self.skip_space(flags);
         let digits = match kind {
             'x' => 2,
@@ -824,15 +870,19 @@ impl<'p> Parser<'p> {
         }
     }
 
-    fn parse_prop(&mut self, flags: &Flags, start: usize) -> Result<Prop, Error> {
+    /// A `\p{...}` query, recorded exactly as written (canonicalization happens
+    /// at emit). The body goes into the tape's scratch rather than staying a
+    /// span, because `x` mode can put whitespace -- and whole `#` comments --
+    /// between any two of its characters.
+    fn parse_prop(&mut self, flags: &Flags, start: usize) -> Result<Prim, Error> {
         let negated = self.peek() == Some('P');
         self.bump();
         self.skip_space(flags);
-        let (key, value, not_equal) = match self.peek() {
+        let body_start = self.tape.text_len();
+        match self.peek() {
             None => return self.err(self.span_from(start), ErrorCode::IncompleteEscape),
             Some('{') => {
                 self.bump();
-                let mut body = String::new();
                 loop {
                     self.skip_space(flags);
                     match self.bump() {
@@ -840,45 +890,74 @@ impl<'p> Parser<'p> {
                             return self.err(self.span_from(start), ErrorCode::IncompleteEscape)
                         }
                         Some('}') => break,
-                        Some(c) => body.push(c),
+                        Some(c) => self.tape.push_text(c),
                     }
                 }
-                split_prop_body(body)
             }
             Some('\\') => {
                 return self.err(self.span_here(), ErrorCode::InvalidUnicodeClass);
             }
             Some(c) => {
                 self.bump();
-                (None, c.to_string(), false)
+                self.tape.push_text(c);
             }
-        };
-        Ok(Prop {
+        }
+        let (key, value, not_equal) = self.split_prop_body(body_start);
+        let aux = self.tape.push_prop(key, value);
+        Ok(Prim::Prop {
+            aux,
             // `\p{sc!=Greek}` is `\P{sc=Greek}`, and `\P{sc!=Greek}` un-negates.
             negated: negated ^ not_equal,
-            key,
-            value,
+            has_key: key.is_some(),
             span: self.span_from(start),
         })
+    }
+
+    /// Splits the body appended since `body_start` into key and value ranges,
+    /// plus whether the separator was `!=`. Upstream checks the three
+    /// separators in exactly this order.
+    #[allow(clippy::type_complexity)]
+    fn split_prop_body(&self, body_start: usize) -> (Option<(u32, u32)>, (u32, u32), bool) {
+        let end = self.tape.text_len();
+        let body = self.tape.text_str().get(body_start..).unwrap_or("");
+        let split = |at: usize, sep: usize| {
+            (
+                Some((body_start as u32, (body_start + at) as u32)),
+                ((body_start + at + sep) as u32, end as u32),
+            )
+        };
+        if let Some(i) = body.find("!=") {
+            let (k, v) = split(i, 2);
+            return (k, v, true);
+        }
+        for sep in [':', '='] {
+            if let Some(i) = body.find(sep) {
+                let (k, v) = split(i, 1);
+                return (k, v, false);
+            }
+        }
+        (None, (body_start as u32, end as u32), false)
     }
 
     // ------------------------------------------------------------- character
     // ------------------------------------------------------------- classes
 
-    /// Parses a bracketed class, cursor at the opening `[`.
-    fn parse_class(&mut self, flags: Flags) -> Result<ClassSet, Error> {
+    /// Parses a bracketed class, cursor at the opening `[`, and pushes its
+    /// `Class` node.
+    fn parse_class(&mut self, flags: Flags) -> Result<(), Error> {
         let start = self.offset();
-        debug_assert_eq!(self.peek(), Some('['));
+        debug_assert!(self.peek() == Some('['));
         self.enter(self.span_here())?;
         let result = self.parse_class_inner(flags, start);
         self.depth -= 1;
         result
     }
 
-    // The final `flush!` clears `pending` on the way out; that write is dead
-    // by construction rather than by accident.
+    // The final `flush!` clears the pending union on the way out; those writes
+    // are dead by construction rather than by accident.
     #[allow(unused_assignments)]
-    fn parse_class_inner(&mut self, flags: Flags, start: usize) -> Result<ClassSet, Error> {
+    fn parse_class_inner(&mut self, flags: Flags, start: usize) -> Result<(), Error> {
+        let mark = self.tape.mark();
         self.bump(); // '['
         self.skip_space(&flags);
         let negated = self.eat('^');
@@ -886,32 +965,42 @@ impl<'p> Parser<'p> {
 
         // Leading `-`s, and a leading `]`, are literals: an empty class cannot
         // be written, so those positions are unambiguous.
-        let mut union: Vec<ClassItem> = Vec::new();
+        let mut union_mark = self.tape.mark();
+        let mut union_len = 0u32;
         while self.peek() == Some('-') {
-            union.push(ClassItem::Literal('-'));
+            self.push_class_literal('-', &flags);
+            union_len += 1;
             self.bump();
             self.skip_space(&flags);
         }
-        if union.is_empty() && self.peek() == Some(']') {
-            union.push(ClassItem::Literal(']'));
+        if union_len == 0 && self.peek() == Some(']') {
+            self.push_class_literal(']', &flags);
+            union_len = 1;
             self.bump();
         }
 
-        let mut acc: Option<Box<ClassSetKind>> = None;
+        // The accumulated left-hand side, once there is one, is always the
+        // subtree that starts at `mark` -- everything appended since belongs to
+        // this class -- so it needs no index of its own.
+        let mut acc = false;
         let mut pending: Option<SetOp> = None;
 
         macro_rules! flush {
             ($op:expr) => {{
-                let rhs = ClassSetKind::Union(core::mem::take(&mut union));
-                acc = Some(Box::new(match (acc.take(), pending.take()) {
-                    (Some(lhs), Some(op)) => ClassSetKind::BinOp {
-                        op,
-                        lhs,
-                        rhs: Box::new(rhs),
-                    },
-                    _ => rhs,
-                }));
+                let union = self
+                    .node(NodeKind::Union, &flags, self.span_from(start))
+                    .a(union_len);
+                self.tape.push(union_mark, union);
+                if let (true, Some(op)) = (acc, pending.take()) {
+                    let binop = self
+                        .node(NodeKind::BinOp, &flags, self.span_from(start))
+                        .a(op.tag());
+                    self.tape.push(mark, binop);
+                }
+                acc = true;
                 pending = $op;
+                union_mark = self.tape.mark();
+                union_len = 0;
             }};
         }
 
@@ -925,16 +1014,17 @@ impl<'p> Parser<'p> {
                 ']' => {
                     self.bump();
                     flush!(None);
-                    let kind = *acc.take().expect("class body is never empty");
-                    return Ok(ClassSet { negated, kind });
+                    let node = self
+                        .node(NodeKind::Class, &flags, self.span_from(start))
+                        .info(if negated { NEGATED } else { 0 });
+                    self.tape.push(mark, node);
+                    return Ok(());
                 }
                 '[' => {
-                    if let Some(item) = self.maybe_parse_posix_class() {
-                        union.push(item);
-                    } else {
-                        let nested = self.parse_class(flags)?;
-                        union.push(ClassItem::Bracketed(nested));
+                    if !self.maybe_parse_posix_class(&flags)? {
+                        self.parse_class(flags)?;
                     }
+                    union_len += 1;
                 }
                 '&' if self.peek_at(1) == Some('&') => {
                     self.bump();
@@ -951,55 +1041,79 @@ impl<'p> Parser<'p> {
                     self.bump();
                     flush!(Some(SetOp::SymmetricDifference));
                 }
-                _ => union.push(self.parse_class_range(&flags)?),
+                _ => {
+                    self.parse_class_range(&flags)?;
+                    union_len += 1;
+                }
             }
         }
     }
 
+    fn push_class_literal(&mut self, c: char, flags: &Flags) {
+        let node = self
+            .node(NodeKind::ClassLiteral, flags, self.span_here())
+            .a(c as u32);
+        self.tape.leaf(node);
+    }
+
     /// `[:alpha:]` / `[:^alpha:]`. Does not advance unless it matches.
-    fn maybe_parse_posix_class(&mut self) -> Option<ClassItem> {
+    fn maybe_parse_posix_class(&mut self, flags: &Flags) -> Result<bool, Error> {
         let save = self.pos;
         self.bump(); // '['
         if !self.eat(':') {
             self.pos = save;
-            return None;
+            return Ok(false);
         }
         let negated = self.eat('^');
-        let mut name = String::new();
+        let name_start = self.offset();
+        let name_end;
         loop {
             match self.peek() {
-                Some(':') => break,
+                Some(':') => {
+                    name_end = self.offset();
+                    break;
+                }
                 Some(c) if c.is_ascii_alphabetic() => {
-                    name.push(c);
                     self.bump();
                 }
                 _ => {
                     self.pos = save;
-                    return None;
+                    return Ok(false);
                 }
             }
         }
         if !(self.eat(':') && self.eat(']')) {
             self.pos = save;
-            return None;
+            return Ok(false);
         }
-        match PosixKind::from_name(&name) {
-            Some(kind) => Some(ClassItem::Posix { kind, negated }),
+        match PosixKind::from_name(self.slice(name_start, name_end)) {
+            Some(kind) => {
+                let node = self
+                    .node(NodeKind::Posix, flags, self.span_from(save))
+                    .a(kind.tag())
+                    .info(if negated { NEGATED } else { 0 });
+                self.tape.leaf(node);
+                Ok(true)
+            }
             None => {
                 self.pos = save;
-                None
+                Ok(false)
             }
         }
     }
 
-    fn parse_class_range(&mut self, flags: &Flags) -> Result<ClassItem, Error> {
+    fn parse_class_range(&mut self, flags: &Flags) -> Result<(), Error> {
         let start = self.offset();
         let first = self.parse_class_item(flags)?;
+        // Taken before `skip_space`, so under `x` mode the span covers the
+        // item's own text, not the whitespace after it.
+        let first_span = self.span_from(start);
         self.skip_space(flags);
         let is_range =
             self.peek() == Some('-') && !matches!(self.peek_at(1), Some(']') | Some('-') | None);
         if !is_range {
-            return Ok(self.class_item(first, start));
+            self.push_class_item(first, flags, first_span);
+            return Ok(());
         }
         self.bump(); // '-'
         self.skip_space(flags);
@@ -1013,16 +1127,40 @@ impl<'p> Parser<'p> {
         if lo > hi {
             return self.err(self.span_from(start), ErrorCode::ClassRangeOutOfOrder);
         }
-        Ok(ClassItem::Range(lo, hi))
+        let node = self
+            .node(NodeKind::ClassRange, flags, self.span_from(start))
+            .a(lo as u32)
+            .b(hi as u32);
+        self.tape.leaf(node);
+        Ok(())
     }
 
-    fn class_item(&self, prim: Prim, _start: usize) -> ClassItem {
-        match prim {
-            Prim::Literal(c) | Prim::ByteLiteral(c) => ClassItem::Literal(c),
-            Prim::Perl { kind, negated } => ClassItem::Perl { kind, negated },
-            Prim::Prop(p) => ClassItem::Prop(p),
-            Prim::Assertion(_) => unreachable!("assertions are rejected in classes"),
-        }
+    /// Appends the node for one class item, at `span` (the item's own text;
+    /// a `Prop` keeps the span it recorded for itself). Assertions never reach
+    /// here -- `parse_class_item` rejects them, and `push_prim` handles them
+    /// itself -- so the arm folds into the literal one rather than costing a
+    /// panic.
+    fn push_class_item(&mut self, prim: Prim, flags: &Flags, span: Span) {
+        let node = match prim {
+            Prim::Perl { kind, negated } => self
+                .node(NodeKind::Perl, flags, span)
+                .a(kind.tag())
+                .info(if negated { NEGATED } else { 0 }),
+            Prim::Prop {
+                aux,
+                negated,
+                has_key,
+                span,
+            } => self
+                .node(NodeKind::Prop, flags, span)
+                .a(aux)
+                .info(if negated { NEGATED } else { 0 } | if has_key { HAS_KEY } else { 0 }),
+            Prim::Literal(c) | Prim::ByteLiteral(c) => {
+                self.node(NodeKind::ClassLiteral, flags, span).a(c as u32)
+            }
+            Prim::Assertion(_) => self.node(NodeKind::ClassLiteral, flags, span),
+        };
+        self.tape.leaf(node);
     }
 
     fn parse_class_item(&mut self, flags: &Flags) -> Result<Prim, Error> {
@@ -1039,29 +1177,6 @@ impl<'p> Parser<'p> {
             Some(c) => Ok(Prim::Literal(c)),
         }
     }
-}
-
-/// Splits a `\p{...}` body into `(key, value, is_not_equal)`. Upstream checks
-/// the three separators in exactly this order.
-fn split_prop_body(body: String) -> (Option<String>, String, bool) {
-    if let Some(i) = body.find("!=") {
-        return (Some(body[..i].to_string()), body[i + 2..].to_string(), true);
-    }
-    if let Some(i) = body.find(':') {
-        return (
-            Some(body[..i].to_string()),
-            body[i + 1..].to_string(),
-            false,
-        );
-    }
-    if let Some(i) = body.find('=') {
-        return (
-            Some(body[..i].to_string()),
-            body[i + 1..].to_string(),
-            false,
-        );
-    }
-    (None, body, false)
 }
 
 fn is_capture_char(c: char, first: bool) -> bool {

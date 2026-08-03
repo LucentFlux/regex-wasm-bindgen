@@ -39,7 +39,6 @@ use alloc::string::String;
 use core::cmp::Ordering;
 use core::ops::Range;
 
-use crate::syntax::ast::Prop;
 use crate::syntax::unicode_names as names;
 
 /// What a resolved `\p{...}` should turn into.
@@ -191,10 +190,12 @@ fn joined(key: &str, value: &str) -> String {
     out
 }
 
-pub fn resolve(prop: &Prop) -> Result<Resolved, ResolveError> {
-    match prop.key {
-        Some(ref key) => resolve_keyed(&normalize(key), &normalize(&prop.value)),
-        None => resolve_bare(&normalize(&prop.value)),
+/// `key` is `None` for a bare `\p{value}`. An explicitly *empty* key is not the
+/// same thing: `\p{=Greek}` looks its key up like any other and finds nothing.
+pub fn resolve(key: Option<&str>, value: &str) -> Result<Resolved, ResolveError> {
+    match key {
+        Some(key) => resolve_keyed(&normalize(key), &normalize(value)),
+        None => resolve_bare(&normalize(value)),
     }
 }
 
@@ -261,18 +262,9 @@ fn rejected_or_not_found(value: &str) -> ResolveError {
 mod tests {
     use super::*;
 
-    fn prop(key: Option<&str>, value: &str) -> Prop {
-        Prop {
-            key: key.map(String::from),
-            value: String::from(value),
-            negated: false,
-            span: Default::default(),
-        }
-    }
-
     /// The `\p{...}` body the emitter would write, rejoined for readability.
     fn body(key: Option<&str>, value: &str) -> String {
-        match resolve(&prop(key, value)) {
+        match resolve(key, value) {
             Ok(Resolved::Prop { key: "", spelling }) => String::from(spelling),
             Ok(Resolved::Prop { key, spelling }) => joined(key, spelling),
             other => panic!("{:?}", other),
@@ -300,13 +292,13 @@ mod tests {
     #[test]
     fn separates_absent_from_unsupported() {
         assert_eq!(
-            resolve(&prop(None, "definitely not a property")),
+            resolve(None, "definitely not a property"),
             Err(ResolveError::NotFound)
         );
         // Upstream knows `Other_Alphabetic`; JavaScript does not.
-        let err = resolve(&prop(None, "oalpha")).unwrap_err();
+        let err = resolve(None, "oalpha").unwrap_err();
         assert!(matches!(err, ResolveError::Unsupported(_)), "{:?}", err);
-        let err = resolve(&prop(Some("age"), "3.2")).unwrap_err();
+        let err = resolve(Some("age"), "3.2").unwrap_err();
         match err {
             ResolveError::Unsupported(body) => assert_eq!(body, "Age=3.2"),
             other => panic!("{:?}", other),
@@ -315,8 +307,8 @@ mod tests {
 
     #[test]
     fn resolves_the_structural_specials() {
-        assert_eq!(resolve(&prop(None, "any")), Ok(Resolved::Any));
-        assert_eq!(resolve(&prop(Some("gc"), "ascii")), Ok(Resolved::Ascii));
-        assert_eq!(resolve(&prop(None, "Assigned")), Ok(Resolved::Assigned));
+        assert_eq!(resolve(None, "any"), Ok(Resolved::Any));
+        assert_eq!(resolve(Some("gc"), "ascii"), Ok(Resolved::Ascii));
+        assert_eq!(resolve(None, "Assigned"), Ok(Resolved::Assigned));
     }
 }
