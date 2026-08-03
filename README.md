@@ -21,26 +21,49 @@ and the rest keep working verbatim.
 ## Binary size
 
 Measured by [`ci/size-report.sh`](ci/size-report.sh), which builds the same program twice
-and runs the real pipeline (`cargo build` → `wasm-bindgen` → `wasm-opt -Oz`):
+and runs the real pipeline (`cargo build` → `wasm-bindgen` → `wasm-opt -Oz`). The brotli
+column is the same binary at `brotli -q 11` -- maximum compression, which is how
+production servers actually serve `.wasm`:
 
-| Build | `.wasm` | added by the regex engine |
-|---|---:|---:|
-| baseline (no regex engine) | 5 KB | -- |
-| upstream `regex` | 797 KB | 774 KiB |
-| this crate (web backend) | 76 KB | 69 KiB |
+| Build | `.wasm` | brotli -q 11 | added by the regex engine |
+|---|---:|---:|---:|
+| baseline (no regex engine) | 17 KB | 6.6 KB | -- |
+| upstream `regex` | 790 KB | 197 KB | 755 KiB |
+| this crate (web backend) | 85 KB | 35 KB | 67 KiB |
 
-**90% smaller.** The number is reported on every PR from the job summary, because binary
-size is the point of the crate and so is measured rather than assumed. (The "added"
-column depends on how small the baseline build itself gets, which moves with the
-toolchain; the total is the stable figure, and it is the one CI enforces.)
+**89% smaller -- 82% smaller over the wire.** The numbers are reported on every PR from
+the job summary, because binary size is the point of the crate and so is measured rather
+than assumed. (The "added" column depends on how small the baseline build itself gets,
+which moves with the toolchain; the total is the stable figure, and it is the one CI
+enforces.)
 
-The engine's share splits as roughly 56 KiB of code (parser, emitter, runtime) and 16 KiB
+The engine's share splits as roughly 64 KiB of code (parser, emitter, runtime) and 17 KiB
 of data (mostly the `\p{...}` name table). That is above the 50 KiB budget the design set,
 and shrinking it is the top open item -- see [Status](#status). CI fails above a hard
 ceiling of 85 KiB total, so the figure can only move down from here, and it fails if
 `core::fmt::write` reappears in the probe -- the formatting machinery cannot be
 dead-code-eliminated once anything reachable formats, so keeping it out is enforced
 rather than hoped for.
+
+## Speed
+
+The size win is paid for in throughput, and the price is measured rather than left as
+folklore: [`ci/bench-report.sh`](ci/bench-report.sh) builds the same probe program the
+size report measures -- both engines, through the same shipping pipeline -- and times
+both under Node on every PR. A representative run (Node 22, ~23 KiB of log-shaped
+haystack per call):
+
+| Engine | per `probe` call | calls/s |
+|---|---:|---:|
+| upstream `regex` | 4.2 ms | ~240 |
+| this crate (web backend) | 21.8 ms | ~46 |
+
+Roughly **5x slower** on this workload, which is the documented trade (see
+[What differs on the web](#what-differs-on-the-web)): haystacks are copied across the
+wasm/JS boundary and offsets mapped between UTF-8 and UTF-16, in exchange for the size
+win above. The numbers are advisory, like the size budget; the only thing the benchmark
+*fails* on is the two engines disagreeing about the workload's answers, because then the
+timings would compare different work.
 
 ## Compatibility
 
@@ -213,7 +236,7 @@ fuzzer runs clean over tens of thousands of generated cases.
 
 Known gaps:
 
-- **Size budget.** 69 KiB added against a 50 KiB target (see above), of which 56 KiB is
+- **Size budget.** 67 KiB added against a 50 KiB target (see above), of which 64 KiB is
   code. Packing the `\p{...}` alias table took 15.4 KiB of data down to 5.0 KiB, and
   building the emitted program and every error message by hand -- no `format!`, so
   `core::fmt` is not in the binary at all -- took 15 KiB off the total. What is left is

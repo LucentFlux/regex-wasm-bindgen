@@ -20,6 +20,10 @@ upstream = ["dep:regex"]
 # No regex engine at all: the floor that `std` and the probe itself cost, so the
 # other two numbers can be reported as *added* bytes.
 baseline = []
+# Adds the `bench_alloc` export that `ci/bench-report.sh` uses to hand `probe` a
+# haystack. Off in the size builds, so the measured binaries stay exactly the
+# shipped shape.
+bench = []
 
 [dependencies]
 regex-wasm-bindgen = { path = "../..", optional = true }

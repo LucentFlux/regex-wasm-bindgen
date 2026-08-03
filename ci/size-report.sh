@@ -72,6 +72,28 @@ build() {
     fi
 }
 
+# The size a browser actually downloads: production servers serve `.wasm`
+# brotli-encoded, so each build is also reported at brotli's maximum quality
+# (-q 11). Prefers the CLI; falls back to Node's built-in zlib bindings, which
+# wrap the same library and produce the same stream.
+brotli_size() {
+    local file="$1"
+    if command -v brotli >/dev/null 2>&1; then
+        brotli -f -q 11 -o "$file.br" "$file"
+    elif command -v node >/dev/null 2>&1; then
+        node - "$file" <<'EOF'
+const z = require("zlib"), fs = require("fs");
+const file = process.argv[2]; // argv[1] is "-", the read-from-stdin marker
+fs.writeFileSync(file + ".br", z.brotliCompressSync(fs.readFileSync(file), {
+    params: { [z.constants.BROTLI_PARAM_QUALITY]: z.constants.BROTLI_MAX_QUALITY },
+}));
+EOF
+    else
+        return 1
+    fi
+    stat -c %s "$file.br"
+}
+
 # Where the bytes are, so an over-budget report says what to go and shrink.
 sections() {
     python3 - "$1" <<'EOF'
@@ -119,16 +141,35 @@ pct=$((saved * 100 / upstream))
 budget=$((BUDGET_KIB * 1024))
 ceiling=$((CEILING_KIB * 1024))
 
+if base_br=$(brotli_size /tmp/probe-baseline.wasm); then
+    web_br=$(brotli_size /tmp/probe-web.wasm)
+    upstream_br=$(brotli_size /tmp/probe-upstream.wasm)
+    saved_br=$((upstream_br - web_br))
+    pct_br=$((saved_br * 100 / upstream_br))
+else
+    echo "note: neither brotli nor node found; compressed sizes not reported" >&2
+    base_br="" web_br="" upstream_br=""
+fi
+
+# A brotli cell, or n/a when no compressor was available.
+br_cell() {
+    if [ -n "$1" ]; then printf '%s B' "$1"; else printf 'n/a'; fi
+}
+
 summary() {
     echo "### wasm size report"
     echo
-    echo "| Build | \`.wasm\` size | added by the engine |"
-    echo "|---|---:|---:|"
-    printf '| baseline (no regex engine) | %s B | -- |\n' "$base"
-    printf '| upstream `regex` | %s B | %s B |\n' "$upstream" "$upstream_added"
-    printf '| this crate (web backend) | %s B | %s B |\n' "$web" "$web_added"
+    echo "| Build | \`.wasm\` size | brotli -q 11 | added by the engine |"
+    echo "|---|---:|---:|---:|"
+    printf '| baseline (no regex engine) | %s B | %s | -- |\n' "$base" "$(br_cell "$base_br")"
+    printf '| upstream `regex` | %s B | %s | %s B |\n' "$upstream" "$(br_cell "$upstream_br")" "$upstream_added"
+    printf '| this crate (web backend) | %s B | %s | %s B |\n' "$web" "$(br_cell "$web_br")" "$web_added"
     echo
-    printf 'Saved %s B (%d%%) of total \`.wasm\` against upstream.\n' "$saved" "$pct"
+    printf 'Saved %s B (%d%%) of total \`.wasm\` against upstream' "$saved" "$pct"
+    if [ -n "$web_br" ]; then
+        printf -- ' -- %s B (%d%%) over the wire at brotli -q 11, which is how production servers ship \`.wasm\`' "$saved_br" "$pct_br"
+    fi
+    printf '.\n'
     echo
     if [ "$web_added" -le "$budget" ]; then
         echo "The web backend adds $((web_added / 1024)) KiB, within the ${BUDGET_KIB} KiB budget."
