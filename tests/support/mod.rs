@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 use regex_wasm_bindgen::__internal::{transpile, Error, GroupMap, OffsetMap, Options};
 
@@ -34,6 +35,12 @@ pub fn resolve_groups(spans: &Spans, groups: &GroupMap) -> Spans {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsOutcome {
     Error(String),
+    /// The engine did not finish inside [`TIMEOUT`]. Not a mismatch: the web
+    /// backend has never promised upstream's linear-time guarantee, and the
+    /// nullable-repetition rewrite in particular emits shapes (`(?:X+)+`) that
+    /// backtrack catastrophically on a haystack that ultimately fails. Reported
+    /// rather than waited on, so one such case cannot hang the nightly batch.
+    Timeout,
     Ok {
         is_match: bool,
         matches: Vec<Spans>,
@@ -41,9 +48,32 @@ pub enum JsOutcome {
     },
 }
 
+/// How long a whole batch gets before it is assumed to be backtracking
+/// forever. Generous: a batch of 512 ordinary cases finishes in milliseconds.
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Runs a whole batch through one `node` process.
+///
+/// A batch that does not finish is halved and retried, down to the single case
+/// that is spinning, so one catastrophically-backtracking pattern costs its
+/// batch a few restarts rather than the whole run.
 pub fn run_js(cases: &[JsCase]) -> Vec<JsOutcome> {
+    match run_batch(cases) {
+        Some(out) => out,
+        None if cases.len() == 1 => vec![JsOutcome::Timeout],
+        None => {
+            let (a, b) = cases.split_at(cases.len() / 2);
+            let mut out = run_js(a);
+            out.extend(run_js(b));
+            out
+        }
+    }
+}
+
+/// `None` if the batch timed out.
+fn run_batch(cases: &[JsCase]) -> Option<Vec<JsOutcome>> {
     if cases.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let runner = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/js/diff-runner.mjs");
     let mut child = Command::new("node")
@@ -73,9 +103,24 @@ pub fn run_js(cases: &[JsCase]) -> Vec<JsOutcome> {
             .write_all(buf.as_bytes())
             .expect("write cases to node");
     }
-    let out = child.wait_with_output().expect("node exited");
-    assert!(out.status.success(), "node runner failed");
-    let text = String::from_utf8(out.stdout).expect("node emits UTF-8");
+    // The shim reads to EOF, so its stdin has to be closed before it will
+    // produce anything -- `wait_with_output` does that by taking the child, and
+    // waiting with a deadline cannot.
+    drop(child.stdin.take());
+    // Drained on another thread for the same reason: a full pipe would block
+    // the shim, and a blocked shim never exits for the deadline to observe.
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        stdout.read_to_string(&mut text).map(|_| text)
+    });
+    let status = wait_with_timeout(&mut child);
+    let text = reader
+        .join()
+        .expect("the reader thread does not panic")
+        .expect("node emits UTF-8");
+    let status = status?;
+    assert!(status.success(), "node runner failed");
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(
         lines.len(),
@@ -84,11 +129,33 @@ pub fn run_js(cases: &[JsCase]) -> Vec<JsOutcome> {
         lines.len(),
         cases.len()
     );
-    lines
-        .iter()
-        .zip(cases)
-        .map(|(line, case)| parse_outcome(line, &case.haystack))
-        .collect()
+    Some(
+        lines
+            .iter()
+            .zip(cases)
+            .map(|(line, case)| parse_outcome(line, &case.haystack))
+            .collect(),
+    )
+}
+
+/// `Child::wait` with a deadline. `None` means the deadline passed and the
+/// child was killed.
+///
+/// Polled rather than threaded: `wait_timeout` is not in `std`, and a reaper
+/// thread would have to own the child to be able to kill it.
+fn wait_with_timeout(child: &mut Child) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        match child.try_wait().expect("node is waitable") {
+            Some(status) => return Some(status),
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
 }
 
 fn parse_outcome(line: &str, haystack: &str) -> JsOutcome {

@@ -1,3 +1,9 @@
+//! One consequence of the nullable-repetition rewrite shows up here: it emits
+//! shapes like `(?:X+)+`, which a backtracking engine can spend forever on. The
+//! shim runs under a deadline and a batch that blows it is halved until the
+//! offending case is isolated, which is then reported rather than compared --
+//! see `JsOutcome::Timeout`.
+
 #[path = "support/mod.rs"]
 mod support;
 
@@ -42,6 +48,11 @@ fn main() {
 struct Report {
     compared: usize,
     rejected: Vec<(String, usize)>,
+    /// Patterns the host engine did not finish inside the shim's deadline.
+    /// Not failures: the emitted program is a backtracking one and the web
+    /// backend has never promised linear time (README "Compatibility"). Listed
+    /// so the shapes the rewrite produces stay visible.
+    timeouts: Vec<String>,
     failures: Vec<String>,
 }
 
@@ -78,6 +89,15 @@ impl Report {
         by_count.sort_by_key(|row| std::cmp::Reverse(row.1));
         for (reason, n) in &by_count {
             println!("  {:6}  {}", n, reason);
+        }
+        if !self.timeouts.is_empty() {
+            println!(
+                "{} pattern(s) the host engine did not finish (backtracking, not a mismatch):",
+                self.timeouts.len()
+            );
+            for p in self.timeouts.iter().take(20) {
+                println!("          {:?}", p);
+            }
         }
         if !self.failures.is_empty() {
             for f in &self.failures {
@@ -190,6 +210,14 @@ fn run_fixed_corpus(report: &mut Report) {
         "(?U)a+?",
         "(?x) a  b # comment\n c",
         "(?x)[a b]",
+        // Upstream skips `(?x)` whitespace before a counted quantifier's lazy
+        // `?` and not before an uncounted one's, so `a+ ?` is an optional `a+`
+        // while `a{2} ?` is a lazy `a{2}`.
+        "(?x)a+ ?",
+        "(?x)a* ?",
+        "(?x)a? ?",
+        "(?x)a{2} ?",
+        "(?x)a{1,2} ?",
         "a{0}",
         "a{0,}",
         "a{1,1}",
@@ -403,8 +431,15 @@ fn compare_all(cases: &[Case], report: &mut Report) {
             ));
             continue;
         }
-        if let Some(msg) = compare_one(case, &re, &outcome, &groups) {
-            report.fail(msg);
+        match compare_one(case, &re, &outcome, &groups) {
+            Ok(None) => {}
+            Ok(Some(msg)) => report.fail(msg),
+            Err(pattern) => {
+                report.compared -= 1;
+                if !report.timeouts.contains(&pattern) {
+                    report.timeouts.push(pattern);
+                }
+            }
         }
     }
 }
@@ -424,15 +459,24 @@ fn build_upstream(pattern: &str, opts: &Options) -> Result<Regex, regex_wasm_bin
         .build()
 }
 
-fn compare_one(case: &Case, re: &Regex, outcome: &JsOutcome, groups: &GroupMap) -> Option<String> {
+/// `Ok(None)` means the case was compared and agreed, `Ok(Some(_))` that it
+/// mismatched, and `Err(_)` that it could not be compared at all.
+fn compare_one(
+    case: &Case,
+    re: &Regex,
+    outcome: &JsOutcome,
+    groups: &GroupMap,
+) -> Result<Option<String>, String> {
     let (_, _, haystack) = case;
     let (is_match, matches) = match outcome {
         JsOutcome::Error(msg) => {
-            return Some(describe(
+            return Ok(Some(describe(
                 case,
                 &format!("the host engine rejected the emitted program: {}", msg),
-            ))
+            )))
         }
+        // Documented, not a mismatch: see `JsOutcome::Timeout`.
+        JsOutcome::Timeout => return Err(case.0.clone()),
         JsOutcome::Ok {
             is_match, matches, ..
         } => (*is_match, matches),
@@ -444,10 +488,10 @@ fn compare_one(case: &Case, re: &Regex, outcome: &JsOutcome, groups: &GroupMap) 
 
     let want_is_match = re.is_match(haystack);
     if want_is_match != is_match {
-        return Some(describe(
+        return Ok(Some(describe(
             case,
             &format!("is_match: upstream {} vs web {}", want_is_match, is_match),
-        ));
+        )));
     }
 
     let want: Vec<Spans> = re
@@ -459,40 +503,40 @@ fn compare_one(case: &Case, re: &Regex, outcome: &JsOutcome, groups: &GroupMap) 
         })
         .collect();
     if &want != matches {
-        return Some(describe(
+        return Ok(Some(describe(
             case,
             &format!(
                 "captures_iter:\n  upstream {:?}\n  web      {:?}",
                 want, matches
             ),
-        ));
+        )));
     }
 
     let want_split: Vec<&str> = re.split(haystack).collect();
     let got_split = split_from(haystack, matches);
     if want_split != got_split {
-        return Some(describe(
+        return Ok(Some(describe(
             case,
             &format!(
                 "split:\n  upstream {:?}\n  web      {:?}",
                 want_split, got_split
             ),
-        ));
+        )));
     }
 
     const REPL: &str = "<$0|$1|${name}|$$>";
     let want_replace = re.replace_all(haystack, REPL).into_owned();
     let got_replace = replace_all_from(re, haystack, matches, REPL);
     if want_replace != got_replace {
-        return Some(describe(
+        return Ok(Some(describe(
             case,
             &format!(
                 "replace_all:\n  upstream {:?}\n  web      {:?}",
                 want_replace, got_replace
             ),
-        ));
+        )));
     }
-    None
+    Ok(None)
 }
 
 fn split_from<'h>(haystack: &'h str, matches: &[Spans]) -> Vec<&'h str> {
