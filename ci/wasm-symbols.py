@@ -13,6 +13,11 @@ answers are exactly the two the size report asks.
 
     wasm-symbols.py --top 10 module.wasm
     wasm-symbols.py --find 4core3fmt5write module.wasm
+
+`--find`'s exit status is the opposite of grep's, because here a match is the
+failure: it exits 0 when it finds nothing (the binary is clean) and 1 when it
+finds something, printing the offending names. That way the caller's success
+branch is the good one and an assertion is a plain `if`.
 """
 
 import sys
@@ -159,7 +164,7 @@ def demangle(name):
 
 def read(path):
     b = open(path, "rb").read()
-    imports = sizes = 0
+    imports = 0
     names = {}
     sizes = []
     for sid, payload in sections(b):
