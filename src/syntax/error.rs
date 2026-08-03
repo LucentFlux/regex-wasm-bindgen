@@ -21,8 +21,8 @@
 use alloc::string::String;
 use core::fmt;
 
-use crate::syntax::ast::Span;
 use crate::syntax::fmt::{push_dec, push_hex4};
+use crate::syntax::tape::Span;
 
 /// Every web-backend rejection message starts with this, so callers can detect
 /// "would have worked natively" programmatically (DESIGN.md 5.5).
@@ -216,9 +216,9 @@ impl Error {
                 out.push_str(UNSUPPORTED_PREFIX);
                 self.push_message(&mut out);
                 out.push_str(" (at bytes ");
-                push_dec(&mut out, self.span.start);
+                push_dec(&mut out, self.span.start as usize);
                 out.push_str("..");
-                push_dec(&mut out, self.span.end);
+                push_dec(&mut out, self.span.end as usize);
                 out.push_str(" of `");
                 out.push_str(&self.pattern);
                 out.push_str("`); see SUPPORT.md");
@@ -228,10 +228,10 @@ impl Error {
                 out.push_str(&self.pattern);
                 out.push_str("\n    ");
                 for (offset, ch) in self.pattern.char_indices() {
-                    if offset >= self.span.end {
+                    if offset >= self.span.end as usize {
                         break;
                     }
-                    if offset < self.span.start {
+                    if offset < self.span.start as usize {
                         // Keep the carets under the right characters for
                         // anything that isn't full-width; good enough for a
                         // terminal, and never wrong about *which* bytes.
@@ -240,7 +240,7 @@ impl Error {
                         out.push('^');
                     }
                 }
-                if self.span.start >= self.pattern.len() {
+                if self.span.start as usize >= self.pattern.len() {
                     out.push('^');
                 }
                 out.push_str("\nerror: ");

@@ -37,7 +37,7 @@ toolchain; the total is the stable figure, and it is the one CI enforces.)
 The engine's share splits as roughly 56 KiB of code (parser, emitter, runtime) and 16 KiB
 of data (mostly the `\p{...}` name table). That is above the 50 KiB budget the design set,
 and shrinking it is the top open item -- see [Status](#status). CI fails above a hard
-ceiling of 85 KiB total, so the figure can only move down from here, and it fails if
+ceiling of 83 KiB total, so the figure can only move down from here, and it fails if
 `core::fmt::write` reappears in the probe -- the formatting machinery cannot be
 dead-code-eliminated once anything reachable formats, so keeping it out is enforced
 rather than hoped for.
@@ -213,16 +213,23 @@ fuzzer runs clean over tens of thousands of generated cases.
 
 Known gaps:
 
-- **Size budget.** 69 KiB added against a 50 KiB target (see above), of which 56 KiB is
-  code. Packing the `\p{...}` alias table took 15.4 KiB of data down to 5.0 KiB, and
-  building the emitted program and every error message by hand -- no `format!`, so
-  `core::fmt` is not in the binary at all -- took 15 KiB off the total. What is left is
-  the boxed-tree `Ast` and the derive/`Drop`/`Vec` machinery woven through
-  parser → analyze → emit; replacing it with a flat node tape is the next lever, worth an
-  estimated 8-12 KiB. See [issue #6](https://github.com/LucentFlux/regex-wasm-bindgen/issues/6)
-  for the profile the estimate comes from. Of the remainder, ~5 KiB is dlmalloc, which
-  belongs to the final binary rather than to this crate: a smaller allocator
-  (`lol_alloc`, `talc`) is a user-side lever.
+- **Size budget.** Still above the 50 KiB target (see above), and shrinking it is the
+  top open item. Packing the `\p{...}` alias table took 15.4 KiB of data down to
+  5.0 KiB; building the emitted program and every error message by hand -- no
+  `format!`, so `core::fmt::write` is not in the binary at all -- took 15 KiB off the
+  total; and replacing the boxed-tree `Ast` with a flat node tape
+  (`src/syntax/tape.rs`) took a further 2.3 KiB, all of it code. That last one came in
+  well under the 8-12 KiB
+  [issue #6](https://github.com/LucentFlux/regex-wasm-bindgen/issues/6) estimated,
+  because two of the three things that estimate priced in -- the byte cursor and
+  span-based group names -- had already landed with the emitter rewrite, and because
+  the walk machinery a tape needs (a work stack, a per-node property byte) is not free
+  either. What is left is mostly the grammar itself. Of the remainder, ~5 KiB is
+  dlmalloc, which belongs to the final binary rather than to this crate: a smaller
+  allocator (`lol_alloc`, `talc`) is a user-side lever. Around 6 KiB of `core::fmt`
+  also survives -- `Formatter::pad` and the `Debug` ecosystem, though not
+  `core::fmt::write` -- retained through the indirect call table by something the
+  profile has not yet pinned down; finding it is the next lever worth pulling.
 - **`regex::bytes`** is native-only, as designed for this release.
 - **The upstream skip-list is 126 entries long.** All of them are compile-time
   rejections of constructs the web backend deliberately refuses (see `SUPPORT.md`);

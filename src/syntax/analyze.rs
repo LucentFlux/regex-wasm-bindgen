@@ -4,13 +4,26 @@
 //! Nothing here touches JS. The one decision that shapes the emitted program is
 //! `CaseMode` (DESIGN.md 5.4): whether the whole pattern can ride the JS `i`
 //! flag, or whether each `(?i)` scope has to be expanded per character.
+//!
+//! # Three passes over a slice, no recursion
+//!
+//! The tape's post-order is exactly a bottom-up fold order, so the structural
+//! facts every later check wants -- can this match the empty string, does it
+//! always succeed, does it capture -- are computed by one forward `for` loop
+//! into [`Props`], a byte per node. The checks themselves are a second,
+//! pre-order pass (an explicit stack, so error *order* is unchanged from the
+//! recursive version this replaces), and the captures a `{0}` deletes are a
+//! third: a `{0}`'s body is a contiguous slice, so finding them is a scan
+//! rather than a walk.
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::syntax::ast::*;
 use crate::syntax::error::{Error, ErrorCode};
+use crate::syntax::options::Options;
 use crate::syntax::parser::Parsed;
+use crate::syntax::tape::*;
 
 /// How case-insensitivity is realised for this pattern.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,23 +64,57 @@ impl GroupMap {
     }
 }
 
+/// Can this subexpression match the empty string?
+pub const NULLABLE: u8 = 1 << 0;
+/// Does it match (possibly empty) at *every* position? Not the same as
+/// `NULLABLE`: `\z` matches the empty string, but only at the end of the
+/// haystack.
+pub const SUCCEEDS: u8 = 1 << 1;
+/// Is *every* match of it empty?
+pub const EMPTY: u8 = 1 << 2;
+/// Does it contain a capture group that can be observed? Captures inside a
+/// `{0}` are deleted with it, so they do not count.
+pub const CAPTURES: u8 = 1 << 3;
+/// Is some capture inside it left unset by at least one path through it?
+pub const CONDITIONAL: u8 = 1 << 4;
+
+/// One byte of structural facts per tape node.
+pub struct Props(Vec<u8>);
+
+impl Props {
+    pub fn get(&self, i: u32) -> u8 {
+        self.0.get(i as usize).copied().unwrap_or(0)
+    }
+
+    pub fn has(&self, i: u32, bit: u8) -> bool {
+        self.get(i) & bit != 0
+    }
+}
+
 pub struct Analysis {
     pub case_mode: CaseMode,
     pub groups: GroupMap,
     /// `Regex::static_captures_len` minus the implicit whole-match group.
     pub static_explicit_captures_len: Option<usize>,
+    /// Needed again at emit, for the one rewrite that depends on structure:
+    /// a greedy `E?` whose body can never fail is emitted as bare `E`.
+    pub props: Props,
 }
 
 pub fn analyze(pattern: &str, parsed: &Parsed, opts: &Options) -> Result<Analysis, Error> {
+    let tape = &parsed.tape;
+    let props = fold(tape);
+    let static_explicit_captures_len = static_captures(tape);
+
     let mut ctx = Ctx {
         pattern,
         opts,
+        tape,
+        props: &props,
         needs_fold: false,
         flag_unusable: false,
-        dead_depth: 0,
-        dead: Vec::new(),
     };
-    ctx.check(&parsed.ast)?;
+    ctx.check()?;
 
     let case_mode = if !ctx.needs_fold {
         CaseMode::None
@@ -82,16 +129,24 @@ pub fn analyze(pattern: &str, parsed: &Parsed, opts: &Options) -> Result<Analysi
     // indices of later groups. `(a){0}(b)` therefore has three slots, of which
     // the middle one is permanently unset and unnamed, while a trailing dead
     // group shrinks `captures_len` instead. Reproduce both.
-    let mut names = parsed.capture_names.clone();
-    for &i in &ctx.dead {
-        names[i as usize] = None;
-    }
-    let live_len = (1..names.len())
+    let dead = dead_captures(tape);
+    let total = parsed.capture_names.len();
+    let live_len = (1..total)
         .rev()
-        .find(|i| !ctx.dead.contains(&(*i as u32)))
+        .find(|i| !dead.contains(&(*i as u32)))
         .map(|i| i + 1)
         .unwrap_or(1);
-    names.truncate(live_len);
+    let mut names: Vec<Option<String>> = Vec::with_capacity(live_len);
+    for (i, span) in parsed.capture_names.iter().take(live_len).enumerate() {
+        let named = !span.is_empty() && !dead.contains(&(i as u32));
+        names.push(named.then(|| {
+            String::from(
+                pattern
+                    .get(span.start as usize..span.end as usize)
+                    .unwrap_or(""),
+            )
+        }));
+    }
 
     Ok(Analysis {
         case_mode,
@@ -99,25 +154,199 @@ pub fn analyze(pattern: &str, parsed: &Parsed, opts: &Options) -> Result<Analysi
             to_js: (0..live_len as u32).collect(),
             names,
         },
-        static_explicit_captures_len: static_captures(&parsed.ast),
+        static_explicit_captures_len,
+        props,
     })
 }
+
+// ------------------------------------------------------------ bottom-up fold
+
+/// Computes [`Props`] for every node in one forward pass.
+///
+/// Post-order guarantees a node's children are already done when it is reached,
+/// so this is the whole of what used to be five mutually recursive predicates
+/// plus a pair of capture-set builders.
+fn fold(tape: &Tape) -> Props {
+    let nodes = tape.nodes();
+    let mut props = vec![0u8; nodes.len()];
+    for (i, node) in nodes.iter().enumerate() {
+        let i = i as u32;
+        let structural = NULLABLE | SUCCEEDS | EMPTY;
+        let bits = match node.kind {
+            NodeKind::Empty => NULLABLE | SUCCEEDS | EMPTY,
+            NodeKind::Assertion => NULLABLE | EMPTY,
+            NodeKind::Literal | NodeKind::Dot | NodeKind::Class => 0,
+            // A capture is set by every successful match of its body, so it
+            // adds a capture without making one conditional.
+            NodeKind::Capture => props[(i - 1) as usize] | CAPTURES,
+            NodeKind::NonCapturing => props[(i - 1) as usize],
+            NodeKind::ZeroOrOne | NodeKind::ZeroOrMore | NodeKind::OneOrMore | NodeKind::Range => {
+                let (min, max) = node.bounds();
+                let dead = max == Some(0);
+                let body = props[(i - 1) as usize];
+                let mut bits = 0;
+                if min == 0 || body & NULLABLE != 0 {
+                    bits |= NULLABLE;
+                }
+                if min == 0 || body & SUCCEEDS != 0 {
+                    bits |= SUCCEEDS;
+                }
+                // A `{0}` is deleted outright, so its body's width is
+                // irrelevant: `(?:a{0})*` is `(?:)*`, which is fine to quantify.
+                if dead || body & EMPTY != 0 {
+                    bits |= EMPTY;
+                }
+                if !dead && body & CAPTURES != 0 {
+                    bits |= CAPTURES;
+                    // Below one guaranteed iteration nothing is certain, so
+                    // every capture in the body becomes conditional.
+                    if min == 0 || body & CONDITIONAL != 0 {
+                        bits |= CONDITIONAL;
+                    }
+                }
+                bits
+            }
+            NodeKind::Concat => {
+                let (all, any) = combine(tape, &props, i);
+                (all & structural) | (any & (CAPTURES | CONDITIONAL))
+            }
+            NodeKind::Alternate => {
+                let (all, any) = combine(tape, &props, i);
+                let mut bits = (any & (NULLABLE | SUCCEEDS | CAPTURES)) | (all & EMPTY);
+                // Capture indices are unique, so a group in one branch is
+                // missing from every other branch's certain set, and an
+                // alternation always has at least two branches: any capture
+                // under one is a capture some path leaves unset.
+                if bits & CAPTURES != 0 {
+                    bits |= CONDITIONAL;
+                }
+                bits
+            }
+            // Everything inside a character class; nothing asks these.
+            _ => 0,
+        };
+        props[i as usize] = bits;
+    }
+    Props(props)
+}
+
+/// The intersection and the union of `i`'s children's bits.
+fn combine(tape: &Tape, props: &[u8], i: u32) -> (u8, u8) {
+    let mut all = 0xff;
+    let mut any = 0;
+    for c in tape.children_rev(i) {
+        let bits = props.get(c as usize).copied().unwrap_or(0);
+        all &= bits;
+        any |= bits;
+    }
+    (all, any)
+}
+
+/// Port of `regex-syntax`'s `Properties::static_explicit_captures_len`, which is
+/// what `Regex::static_captures_len` reports (plus one for the whole match).
+///
+/// `None` -- "the count depends on the haystack" -- is `u32::MAX` on the way
+/// through, which no real count can reach.
+fn static_captures(tape: &Tape) -> Option<usize> {
+    const UNKNOWN: u32 = u32::MAX;
+    let nodes = tape.nodes();
+    let mut counts = vec![0u32; nodes.len()];
+    for (i, node) in nodes.iter().enumerate() {
+        let i = i as u32;
+        let child = |counts: &[u32]| counts[(i - 1) as usize];
+        counts[i as usize] = match node.kind {
+            NodeKind::Capture => match child(&counts) {
+                UNKNOWN => UNKNOWN,
+                n => n.saturating_add(1),
+            },
+            NodeKind::NonCapturing => child(&counts),
+            NodeKind::ZeroOrOne | NodeKind::ZeroOrMore | NodeKind::OneOrMore | NodeKind::Range => {
+                let inner = child(&counts);
+                let (min, max) = node.bounds();
+                if inner != UNKNOWN && min == 0 && inner > 0 {
+                    // Repeating zero times means zero groups; anything else and
+                    // the count depends on the haystack.
+                    if max == Some(0) {
+                        0
+                    } else {
+                        UNKNOWN
+                    }
+                } else {
+                    inner
+                }
+            }
+            NodeKind::Concat => {
+                let mut total = 0u32;
+                for c in tape.children_rev(i) {
+                    let n = counts[c as usize];
+                    total = if n == UNKNOWN {
+                        UNKNOWN
+                    } else {
+                        total.saturating_add(n)
+                    };
+                    if total == UNKNOWN {
+                        break;
+                    }
+                }
+                total
+            }
+            NodeKind::Alternate => {
+                let mut branches = tape.children_rev(i);
+                let first = branches.next().map_or(0, |c| counts[c as usize]);
+                let mut out = first;
+                for c in branches {
+                    if counts[c as usize] != first {
+                        out = UNKNOWN;
+                    }
+                }
+                out
+            }
+            _ => 0,
+        };
+    }
+    match counts.last().copied().unwrap_or(0) {
+        UNKNOWN => None,
+        n => Some(n as usize),
+    }
+}
+
+/// The capture indices a `{0}` deletes along with its body.
+///
+/// A `{0}`'s body is the slice that ends just before it, so this is a scan
+/// rather than a walk. Nested `{0}`s report the same index twice, which is
+/// harmless: the result is only ever membership-tested.
+fn dead_captures(tape: &Tape) -> Vec<u32> {
+    let mut dead = Vec::new();
+    let nodes = tape.nodes();
+    for (i, node) in nodes.iter().enumerate() {
+        if !node.is_dead_repeat() {
+            continue;
+        }
+        let start = tape.subtree_start(i as u32) as usize;
+        for inner in nodes.get(start..i).unwrap_or(&[]) {
+            if inner.kind == NodeKind::Capture {
+                dead.push(inner.a);
+            }
+        }
+    }
+    dead
+}
+
+// ------------------------------------------------------------------- checking
 
 struct Ctx<'a> {
     pattern: &'a str,
     opts: &'a Options,
+    tape: &'a Tape,
+    props: &'a Props,
     /// Some case-relevant node is under `(?i)`, so folding has to happen.
     needs_fold: bool,
     /// Some node would be *changed* by a global Unicode `i` flag in a way
     /// `regex` would not change it.
     flag_unusable: bool,
-    /// Nesting depth inside `{0}` repetitions, whose contents upstream deletes.
-    dead_depth: u32,
-    /// Capture indices deleted along with a `{0}` repetition.
-    dead: Vec<u32>,
 }
 
-impl<'a> Ctx<'a> {
+impl Ctx<'_> {
     fn err<T>(&self, span: Span, code: ErrorCode) -> Result<T, Error> {
         Err(Error::new(self.pattern, span, code))
     }
@@ -130,111 +359,85 @@ impl<'a> Ctx<'a> {
         self.opts.line_terminator.is_ascii_alphabetic()
     }
 
-    fn note(&mut self, case_sensitive: bool, flags: &Flags) {
+    fn note(&mut self, case_sensitive: bool, flags: NodeFlags) {
         if !case_sensitive {
             return;
         }
-        if flags.case_insensitive {
+        if flags.case_insensitive() {
             self.needs_fold = true;
         }
-        if !(flags.case_insensitive && flags.unicode) {
+        if !(flags.case_insensitive() && flags.unicode()) {
             self.flag_unusable = true;
         }
     }
 
-    fn check(&mut self, ast: &Ast) -> Result<(), Error> {
-        match *ast {
-            Ast::Empty => {}
-            Ast::Literal(ref lit) => {
-                // A non-ASCII *character* is fine inside `(?-u)`: upstream
-                // encodes it as its UTF-8 bytes, which can only ever match valid
-                // UTF-8. A `\xHH` byte escape above 0x7F is not -- that really is
-                // a lone byte.
-                if !lit.flags.unicode && lit.byte_escape && !lit.ch.is_ascii() {
-                    return self.err(lit.span, ErrorCode::MatchesInvalidUtf8);
-                }
-                self.note(is_cased_char(lit.ch), &lit.flags);
-            }
-            Ast::Dot(ref dot) => {
-                if !dot.flags.unicode {
-                    return self.err(dot.span, ErrorCode::MatchesInvalidUtf8);
-                }
-                if !dot.flags.dot_matches_new_line && !dot.flags.crlf {
-                    if !self.opts.line_terminator.is_ascii() {
-                        return self.err(dot.span, ErrorCode::LineTerminatorNotAscii);
+    /// A pre-order walk, so an error names the outermost offending construct
+    /// exactly as the recursive version did.
+    fn check(&mut self) -> Result<(), Error> {
+        let mut stack = vec![self.tape.root()];
+        while let Some(i) = stack.pop() {
+            let node = *self.tape.get(i);
+            match node.kind {
+                NodeKind::Literal => {
+                    // A non-ASCII *character* is fine inside `(?-u)`: upstream
+                    // encodes it as its UTF-8 bytes, which can only ever match
+                    // valid UTF-8. A `\xHH` byte escape above 0x7F is not --
+                    // that really is a lone byte.
+                    if !node.flags.unicode() && node.has(BYTE_ESCAPE) && !node.ch().is_ascii() {
+                        return self.err(node.span, ErrorCode::MatchesInvalidUtf8);
                     }
-                    if self.line_terminator_is_cased() {
-                        self.flag_unusable = true;
-                    }
+                    self.note(is_cased_char(node.ch()), node.flags);
                 }
-            }
-            Ast::Assertion(ref a) => {
-                let word = matches!(
-                    a.kind,
-                    AssertionKind::WordBoundary
-                        | AssertionKind::NotWordBoundary
-                        | AssertionKind::WordStart
-                        | AssertionKind::WordEnd
-                        | AssertionKind::WordStartHalf
-                        | AssertionKind::WordEndHalf
-                );
-                // An ASCII word class is *not* closed under Unicode folding
-                // (`k` would gain U+212A), so it blocks the uniform flag.
-                if word && !a.flags.unicode {
-                    self.flag_unusable = true;
-                }
-                let line = matches!(a.kind, AssertionKind::Caret | AssertionKind::Dollar)
-                    && a.flags.multi_line
-                    && !a.flags.crlf;
-                if line {
-                    if !self.opts.line_terminator.is_ascii() {
-                        return self.err(a.span, ErrorCode::LineTerminatorNotAscii);
+                NodeKind::Dot => {
+                    if !node.flags.unicode() {
+                        return self.err(node.span, ErrorCode::MatchesInvalidUtf8);
                     }
-                    if self.line_terminator_is_cased() {
-                        self.flag_unusable = true;
+                    if !node.flags.dot_matches_new_line() && !node.flags.crlf() {
+                        if !self.opts.line_terminator.is_ascii() {
+                            return self.err(node.span, ErrorCode::LineTerminatorNotAscii);
+                        }
+                        if self.line_terminator_is_cased() {
+                            self.flag_unusable = true;
+                        }
                     }
                 }
-            }
-            Ast::Class(ref cls) => {
-                self.check_set(&cls.set, &cls.flags, cls.span)?;
-                if !cls.flags.unicode && has_negation(&cls.set) {
-                    // A `Regex` may never match invalid UTF-8. In ASCII mode
-                    // every class atom is ASCII-only, so complementing one always
-                    // pulls in 0x80..=0xFF -- and upstream validates each class
-                    // right after its own negation, before any surrounding
-                    // intersection could bring it back into range. So `(?-u)\D`,
-                    // `(?-u)[^a]`, `(?-u)[[:^alpha:]]` and even
-                    // `(?-u)[[^a]&&[b]]` are all errors.
-                    return self.err(cls.span, ErrorCode::MatchesInvalidUtf8);
+                NodeKind::Assertion => self.check_assertion(&node)?,
+                NodeKind::Class => {
+                    self.check_class(i)?;
+                    // The class's contents were just checked as a slice; the
+                    // walk has no business inside it.
+                    continue;
                 }
-                let cased = set_is_cased(&cls.set, &cls.flags);
-                self.note(cased, &cls.flags);
-            }
-            Ast::Group(ref g) => {
-                if let GroupKind::Capture { index, .. } = g.kind {
-                    if self.dead_depth > 0 {
-                        self.dead.push(index);
+                NodeKind::ZeroOrOne
+                | NodeKind::ZeroOrMore
+                | NodeKind::OneOrMore
+                | NodeKind::Range => {
+                    if !node.is_dead_repeat() {
+                        self.check_repeat(i, &node)?;
                     }
                 }
-                self.check(&g.ast)?
+                _ => {}
             }
-            Ast::Repeat(ref r) => {
-                let dead = matches!(r.kind, RepeatKind::Range { max: Some(0), .. });
-                if dead {
-                    self.dead_depth += 1;
-                }
-                if !dead {
-                    self.check_repeat(r)?;
-                }
-                self.check(&r.ast)?;
-                if dead {
-                    self.dead_depth -= 1;
-                }
+            for c in self.tape.children_rev(i) {
+                stack.push(c);
             }
-            Ast::Concat(ref xs) | Ast::Alternate(ref xs) => {
-                for x in xs {
-                    self.check(x)?;
-                }
+        }
+        Ok(())
+    }
+
+    fn check_assertion(&mut self, node: &Node) -> Result<(), Error> {
+        let kind = node.assertion();
+        // An ASCII word class is *not* closed under Unicode folding (`k` would
+        // gain U+212A), so it blocks the uniform flag.
+        if kind.is_word() && !node.flags.unicode() {
+            self.flag_unusable = true;
+        }
+        if kind.is_line() && node.flags.multi_line() && !node.flags.crlf() {
+            if !self.opts.line_terminator.is_ascii() {
+                return self.err(node.span, ErrorCode::LineTerminatorNotAscii);
+            }
+            if self.line_terminator_is_cased() {
+                self.flag_unusable = true;
             }
         }
         Ok(())
@@ -259,8 +462,9 @@ impl<'a> Ctx<'a> {
     /// * `{0}`, whose body upstream deletes outright;
     /// * a body that is *always* zero-width and captures nothing (`(?:\b)*`),
     ///   where an abandoned iteration is indistinguishable from a kept one.
-    fn check_repeat(&self, r: &Repeat) -> Result<(), Error> {
-        let (rmin, rmax) = bounds(r.kind);
+    fn check_repeat(&self, i: u32, node: &Node) -> Result<(), Error> {
+        let (min, max) = node.bounds();
+        let body = self.props.get(self.tape.only_child(i));
         // JavaScript clears the capture groups inside a quantified body before
         // *every* iteration; `regex` (like Perl) leaves them alone. The two only
         // disagree when a later iteration can succeed without re-setting a group
@@ -268,13 +472,12 @@ impl<'a> Ctx<'a> {
         // drops it in JS -- which is exactly "some path through the body does not
         // set this group". Bodies that set every group on every path, and
         // quantifiers that can only run once, are unaffected.
-        if rmax.map_or(true, |max| max > 1) && has_conditional_capture(&r.ast) {
-            return self.err(r.span, ErrorCode::RepeatConditionalCapture);
+        if max.map_or(true, |max| max > 1) && body & CONDITIONAL != 0 {
+            return self.err(node.span, ErrorCode::RepeatConditionalCapture);
         }
-        if !nullable(&r.ast) {
+        if body & NULLABLE == 0 {
             return Ok(());
         }
-        let (min, max) = (rmin, rmax);
         // An exact count expands to a concatenation on both sides: every
         // iteration is mandatory, so JavaScript never reaches its empty-check.
         if max == Some(min) {
@@ -285,221 +488,79 @@ impl<'a> Ctx<'a> {
             // iteration is indistinguishable from the branch already taken.
             // Greedy `E?` is rewritten to bare `E`, which is only equivalent
             // when `E` cannot fail -- `\z?` must keep its `?`.
-            if !r.greedy || always_succeeds(&r.ast) {
+            if !node.has(GREEDY) || body & SUCCEEDS != 0 {
                 return Ok(());
             }
         }
-        if always_empty(&r.ast) && !has_captures(&r.ast) {
+        if body & EMPTY != 0 && body & CAPTURES == 0 {
             return Ok(());
         }
-        self.err(r.span, ErrorCode::RepeatNullableBody)
+        self.err(node.span, ErrorCode::RepeatNullableBody)
     }
 
-    /// `(?-u)` promises the pattern only matches ASCII, because a `Regex` (as
-    /// opposed to `bytes::Regex`) may never match invalid UTF-8. Upstream
-    /// enforces that; so do we, with the same shape of error.
-    fn check_set(&mut self, set: &ClassSet, flags: &Flags, span: Span) -> Result<(), Error> {
-        self.check_kind(&set.kind, flags, span)
-    }
+    /// Everything a bracketed class needs, over its subtree as a slice.
+    ///
+    /// The three questions -- is any atom outside ASCII under `(?-u)`, is any
+    /// part of it complemented, is any part of it cased -- are all per-atom, and
+    /// nesting changes none of them, so the tree structure is irrelevant here.
+    /// Slice order is item order, which is what keeps the errors in the order
+    /// the recursive version reported them.
+    fn check_class(&mut self, i: u32) -> Result<(), Error> {
+        let cls = *self.tape.get(i);
+        let flags = cls.flags;
+        let start = self.tape.subtree_start(i);
+        let mut negated = cls.has(NEGATED);
+        let mut cased = false;
 
-    fn check_kind(&mut self, kind: &ClassSetKind, flags: &Flags, span: Span) -> Result<(), Error> {
-        match *kind {
-            ClassSetKind::Union(ref items) => {
-                for item in items {
-                    match *item {
-                        ClassItem::Literal(c) => {
-                            if !flags.unicode && !c.is_ascii() {
-                                return self.err(span, ErrorCode::UnicodeNotAllowed);
-                            }
-                        }
-                        ClassItem::Range(lo, hi) => {
-                            if !flags.unicode && (!lo.is_ascii() || !hi.is_ascii()) {
-                                return self.err(span, ErrorCode::UnicodeNotAllowed);
-                            }
-                        }
-                        ClassItem::Prop(ref p) => {
-                            if !flags.unicode {
-                                return self.err(p.span, ErrorCode::UnicodeNotAllowed);
-                            }
-                        }
-                        ClassItem::Perl { .. } | ClassItem::Posix { .. } => {}
-                        ClassItem::Bracketed(ref nested) => {
-                            self.check_set(nested, flags, span)?;
-                        }
+        for j in start..i {
+            let item = self.tape.get(j);
+            match item.kind {
+                NodeKind::ClassLiteral => {
+                    if !flags.unicode() && !item.ch().is_ascii() {
+                        return self.err(cls.span, ErrorCode::UnicodeNotAllowed);
                     }
+                    cased = cased || is_cased_char(item.ch());
                 }
-            }
-            ClassSetKind::BinOp {
-                ref lhs, ref rhs, ..
-            } => {
-                self.check_kind(lhs, flags, span)?;
-                self.check_kind(rhs, flags, span)?;
+                NodeKind::ClassRange => {
+                    if !flags.unicode() && (!item.ch().is_ascii() || !item.ch_b().is_ascii()) {
+                        return self.err(cls.span, ErrorCode::UnicodeNotAllowed);
+                    }
+                    cased = cased || range_is_cased(item.ch(), item.ch_b());
+                }
+                NodeKind::Prop => {
+                    if !flags.unicode() {
+                        return self.err(item.span, ErrorCode::UnicodeNotAllowed);
+                    }
+                    negated = negated || item.has(NEGATED);
+                    cased = true;
+                }
+                // In Unicode mode `\w`/`\d`/`\s` expand to properties that are
+                // closed under simple folding; in ASCII mode `\w` expands to a
+                // literal `[0-9A-Za-z_]`, which is not.
+                NodeKind::Perl => {
+                    negated = negated || item.has(NEGATED);
+                    cased = cased || (!flags.unicode() && item.perl() == PerlKind::Word);
+                }
+                NodeKind::Posix => {
+                    negated = negated || item.has(NEGATED);
+                    cased = cased || item.posix().has_letters();
+                }
+                NodeKind::Class => negated = negated || item.has(NEGATED),
+                _ => {}
             }
         }
+
+        if !flags.unicode() && negated {
+            // A `Regex` may never match invalid UTF-8. In ASCII mode every
+            // class atom is ASCII-only, so complementing one always pulls in
+            // 0x80..=0xFF -- and upstream validates each class right after its
+            // own negation, before any surrounding intersection could bring it
+            // back into range. So `(?-u)\D`, `(?-u)[^a]`, `(?-u)[[:^alpha:]]`
+            // and even `(?-u)[[^a]&&[b]]` are all errors.
+            return self.err(cls.span, ErrorCode::MatchesInvalidUtf8);
+        }
+        self.note(cased, flags);
         Ok(())
-    }
-}
-
-pub fn bounds(kind: RepeatKind) -> (u32, Option<u32>) {
-    match kind {
-        RepeatKind::ZeroOrOne => (0, Some(1)),
-        RepeatKind::ZeroOrMore => (0, None),
-        RepeatKind::OneOrMore => (1, None),
-        RepeatKind::Range { min, max } => (min, max),
-    }
-}
-
-/// Can this subexpression match the empty string?
-pub fn nullable(ast: &Ast) -> bool {
-    match *ast {
-        Ast::Empty | Ast::Assertion(_) => true,
-        Ast::Literal(_) | Ast::Dot(_) | Ast::Class(_) => false,
-        Ast::Group(ref g) => nullable(&g.ast),
-        Ast::Repeat(ref r) => bounds(r.kind).0 == 0 || nullable(&r.ast),
-        Ast::Concat(ref xs) => xs.iter().all(nullable),
-        Ast::Alternate(ref xs) => xs.iter().any(nullable),
-    }
-}
-
-/// Does this subexpression match (possibly empty) at *every* position?
-///
-/// Not the same as `nullable`: `\z` matches the empty string, but only at the
-/// end of the haystack.
-pub fn always_succeeds(ast: &Ast) -> bool {
-    match *ast {
-        Ast::Empty => true,
-        Ast::Assertion(_) | Ast::Literal(_) | Ast::Dot(_) | Ast::Class(_) => false,
-        Ast::Group(ref g) => always_succeeds(&g.ast),
-        Ast::Repeat(ref r) => bounds(r.kind).0 == 0 || always_succeeds(&r.ast),
-        Ast::Concat(ref xs) => xs.iter().all(always_succeeds),
-        Ast::Alternate(ref xs) => xs.iter().any(always_succeeds),
-    }
-}
-
-/// Is *every* match of this subexpression empty?
-pub fn always_empty(ast: &Ast) -> bool {
-    match *ast {
-        Ast::Empty | Ast::Assertion(_) => true,
-        Ast::Literal(_) | Ast::Dot(_) | Ast::Class(_) => false,
-        Ast::Group(ref g) => always_empty(&g.ast),
-        // A `{0}` repetition is deleted outright, so its body's width is
-        // irrelevant: `(?:a{0})*` is `(?:)*`, which is fine to quantify.
-        Ast::Repeat(ref r) => bounds(r.kind).1 == Some(0) || always_empty(&r.ast),
-        Ast::Concat(ref xs) => xs.iter().all(always_empty),
-        Ast::Alternate(ref xs) => xs.iter().all(always_empty),
-    }
-}
-
-pub fn has_captures(ast: &Ast) -> bool {
-    match *ast {
-        Ast::Empty | Ast::Assertion(_) | Ast::Literal(_) | Ast::Dot(_) | Ast::Class(_) => false,
-        Ast::Group(ref g) => matches!(g.kind, GroupKind::Capture { .. }) || has_captures(&g.ast),
-        // Captures inside a `{0}` are deleted with it, so they cannot be
-        // observed and cannot diverge.
-        Ast::Repeat(ref r) => bounds(r.kind).1 != Some(0) && has_captures(&r.ast),
-        Ast::Concat(ref xs) | Ast::Alternate(ref xs) => xs.iter().any(has_captures),
-    }
-}
-
-/// True if some capture group inside `ast` is left unset by at least one path
-/// through it.
-fn has_conditional_capture(ast: &Ast) -> bool {
-    let mut all = Vec::new();
-    collect_captures(ast, &mut all);
-    if all.is_empty() {
-        return false;
-    }
-    let certain = certain_captures(ast);
-    all.iter().any(|g| !certain.contains(g))
-}
-
-fn collect_captures(ast: &Ast, out: &mut Vec<u32>) {
-    match *ast {
-        Ast::Empty | Ast::Assertion(_) | Ast::Literal(_) | Ast::Dot(_) | Ast::Class(_) => {}
-        Ast::Group(ref g) => {
-            if let GroupKind::Capture { index, .. } = g.kind {
-                out.push(index);
-            }
-            collect_captures(&g.ast, out);
-        }
-        // Deleted along with the `{0}`, so not a capture any alternative could
-        // leave conditionally unset.
-        Ast::Repeat(ref r) => {
-            if bounds(r.kind).1 != Some(0) {
-                collect_captures(&r.ast, out)
-            }
-        }
-        Ast::Concat(ref xs) | Ast::Alternate(ref xs) => {
-            for x in xs {
-                collect_captures(x, out);
-            }
-        }
-    }
-}
-
-/// The groups every successful match of `ast` necessarily sets.
-fn certain_captures(ast: &Ast) -> Vec<u32> {
-    match *ast {
-        Ast::Empty | Ast::Assertion(_) | Ast::Literal(_) | Ast::Dot(_) | Ast::Class(_) => {
-            Vec::new()
-        }
-        Ast::Group(ref g) => {
-            let mut out = certain_captures(&g.ast);
-            if let GroupKind::Capture { index, .. } = g.kind {
-                out.push(index);
-            }
-            out
-        }
-        Ast::Repeat(ref r) => {
-            if bounds(r.kind).0 >= 1 {
-                certain_captures(&r.ast)
-            } else {
-                Vec::new()
-            }
-        }
-        Ast::Concat(ref xs) => {
-            let mut out = Vec::new();
-            for x in xs {
-                out.extend(certain_captures(x));
-            }
-            out
-        }
-        Ast::Alternate(ref xs) => {
-            let mut it = xs.iter();
-            let mut out = match it.next() {
-                None => return Vec::new(),
-                Some(first) => certain_captures(first),
-            };
-            for x in it {
-                let other = certain_captures(x);
-                out.retain(|g| other.contains(g));
-            }
-            out
-        }
-    }
-}
-
-/// True if any part of this class is complemented -- the class itself, a
-/// nested bracket, `\D`/`\S`/`\W`, or `[:^alpha:]`.
-fn has_negation(set: &ClassSet) -> bool {
-    set.negated || kind_has_negation(&set.kind)
-}
-
-fn kind_has_negation(kind: &ClassSetKind) -> bool {
-    match *kind {
-        ClassSetKind::Union(ref items) => items.iter().any(item_has_negation),
-        ClassSetKind::BinOp {
-            ref lhs, ref rhs, ..
-        } => kind_has_negation(lhs) || kind_has_negation(rhs),
-    }
-}
-
-fn item_has_negation(item: &ClassItem) -> bool {
-    match *item {
-        ClassItem::Literal(_) | ClassItem::Range(..) => false,
-        ClassItem::Perl { negated, .. } | ClassItem::Posix { negated, .. } => negated,
-        ClassItem::Prop(ref p) => p.negated,
-        ClassItem::Bracketed(ref set) => has_negation(set),
     }
 }
 
@@ -510,100 +571,7 @@ pub fn is_cased_char(c: char) -> bool {
     c.is_ascii_alphabetic() || !c.is_ascii()
 }
 
-pub fn set_is_cased(set: &ClassSet, flags: &Flags) -> bool {
-    kind_is_cased(&set.kind, flags)
-}
-
-fn kind_is_cased(kind: &ClassSetKind, flags: &Flags) -> bool {
-    match *kind {
-        ClassSetKind::Union(ref items) => items.iter().any(|i| item_is_cased(i, flags)),
-        ClassSetKind::BinOp {
-            ref lhs, ref rhs, ..
-        } => kind_is_cased(lhs, flags) || kind_is_cased(rhs, flags),
-    }
-}
-
-fn item_is_cased(item: &ClassItem, flags: &Flags) -> bool {
-    match *item {
-        ClassItem::Literal(c) => is_cased_char(c),
-        ClassItem::Range(lo, hi) => range_is_cased(lo, hi),
-        // In Unicode mode `\w`/`\d`/`\s` expand to properties that are closed
-        // under simple folding; in ASCII mode `\w` expands to a literal
-        // `[0-9A-Za-z_]`, which is not.
-        ClassItem::Perl { kind, .. } => !flags.unicode && kind == PerlKind::Word,
-        ClassItem::Posix { kind, .. } => posix_has_letters(kind),
-        ClassItem::Prop(_) => true,
-        ClassItem::Bracketed(ref set) => set_is_cased(set, flags),
-    }
-}
-
 pub fn range_is_cased(lo: char, hi: char) -> bool {
     let overlaps = |a: char, b: char| lo <= b && a <= hi;
     overlaps('A', 'Z') || overlaps('a', 'z') || hi > '\x7F'
-}
-
-fn posix_has_letters(kind: PosixKind) -> bool {
-    matches!(
-        kind,
-        PosixKind::Alnum
-            | PosixKind::Alpha
-            | PosixKind::Ascii
-            | PosixKind::Graph
-            | PosixKind::Lower
-            | PosixKind::Print
-            | PosixKind::Upper
-            | PosixKind::Word
-            | PosixKind::Xdigit
-    )
-}
-
-/// Port of `regex-syntax`'s `Properties::static_explicit_captures_len`, which is
-/// what `Regex::static_captures_len` reports (plus one for the whole match).
-fn static_captures(ast: &Ast) -> Option<usize> {
-    match *ast {
-        Ast::Empty | Ast::Literal(_) | Ast::Dot(_) | Ast::Class(_) | Ast::Assertion(_) => Some(0),
-        Ast::Group(ref g) => {
-            let inner = static_captures(&g.ast)?;
-            match g.kind {
-                GroupKind::Capture { .. } => Some(inner.saturating_add(1)),
-                GroupKind::NonCapturing => Some(inner),
-            }
-        }
-        Ast::Concat(ref xs) => {
-            let mut total = 0usize;
-            for x in xs {
-                total = total.saturating_add(static_captures(x)?);
-            }
-            Some(total)
-        }
-        Ast::Alternate(ref xs) => {
-            let first = static_captures(xs.first()?)?;
-            for x in &xs[1..] {
-                if static_captures(x) != Some(first) {
-                    return None;
-                }
-            }
-            Some(first)
-        }
-        Ast::Repeat(ref r) => {
-            let inner = static_captures(&r.ast)?;
-            let (min, max) = match r.kind {
-                RepeatKind::ZeroOrOne => (0, Some(1)),
-                RepeatKind::ZeroOrMore => (0, None),
-                RepeatKind::OneOrMore => (1, None),
-                RepeatKind::Range { min, max } => (min, max),
-            };
-            if min == 0 && inner > 0 {
-                // Repeating zero times means zero groups; anything else and the
-                // count depends on the haystack.
-                if max == Some(0) {
-                    Some(0)
-                } else {
-                    None
-                }
-            } else {
-                Some(inner)
-            }
-        }
-    }
 }
