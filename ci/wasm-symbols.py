@@ -122,14 +122,23 @@ ESCAPES = {
 }
 
 
+def strip_hash(name):
+    """Drops the trailing `::h<16 hex>` disambiguator."""
+    i = name.rfind("::h")
+    if i != -1 and len(name) - i == 19 and all(c in "0123456789abcdef" for c in name[i + 3 :]):
+        return name[:i]
+    return name
+
+
 def demangle(name):
     """Legacy Rust mangling (`_ZN<len><part>...E`), enough for a summary table.
 
     Anything that does not parse comes back unchanged, which is the right answer
-    for `probe` and for the wasm-bindgen shims.
+    for `probe`, for the wasm-bindgen shims, and for the names wasm-bindgen has
+    already demangled on its way through.
     """
     if not name.startswith("_ZN") or not name.endswith("E"):
-        return name
+        return strip_hash(name)
     parts, i, body = [], 3, name[:-1]
     while i < len(body):
         j = i
@@ -173,7 +182,7 @@ def main(argv):
         for name, size in sorted(funcs, key=lambda f: -f[1])[: int(argv[2])]:
             print(f"{size:>8}  {demangle(name)}")
         return 0
-    hits = [n for n, _ in funcs if any(pat in n for pat in argv[2:-1])]
+    hits = [demangle(n) for n, _ in funcs if any(pat in n for pat in argv[2:-1])]
     for name in sorted(set(hits)):
         print(name)
     return 1 if hits else 0
