@@ -11,11 +11,24 @@ The rejection list at the bottom is complete: everything else in the grammar
 translates.
 
 > **Note on DESIGN.md 5.5.** The design predicted two rejection rows. Two more
-> were found by the differential fuzzer during implementation -- the nullable
-> repetition and repeated-capture rows below. Both are places where JavaScript
-> and `regex` genuinely disagree about quantifiers, which DESIGN.md 5.3's
-> semantics argument did not account for. Neither is reconcilable by rewriting,
-> so they are refused loudly rather than left to mismatch silently.
+> were found by the differential fuzzer during implementation -- nullable
+> repetition bodies and repeated conditional captures. Both are places where
+> JavaScript and `regex` genuinely disagree about quantifiers, which
+> DESIGN.md 5.3's semantics argument did not account for.
+>
+> The nullable-repetition row was refused outright at first, on the grounds
+> that the disagreement was not reconcilable by rewriting. That was wrong: it
+> is, for everything except the one shape below, by never emitting a
+> JavaScript quantifier with a nullable body at all. That rewrite is now the
+> "repetition whose body can match the empty string" row above, and it took 89
+> entries off the vendored suite's skip list.
+
+> **Caveat: backtracking.** The rewrite can turn a pattern into a shape that
+> backtracks catastrophically -- `(?:(?:.*)*)=` comes out shaped like
+> `(?:(?:[^\n]+)+|)=`, and a haystack with no `=` in it makes a JS engine
+> work exponentially hard. This backend has never promised upstream's
+> linear-time guarantee (see the README), but these patterns used to be
+> refused rather than slow, so it is worth saying plainly.
 
 ## Literals and escapes
 
@@ -65,6 +78,7 @@ translates.
 | `.` | `[^\n]` (JS `.` also excludes `\r`/U+2028/U+2029 and is never emitted) |
 | `(?s).` / `(?R).` | `[\u{0}-\u{10FFFF}]` / `[^\r\n]` |
 | `? * + {n} {n,} {n,m}` and lazy variants | identical syntax and identical greedy/lazy preference order |
+| a repetition whose body can match the empty string (`(a*)*`, `(?:|a)+`, `X(.?){0,8}Y`) | rewritten so no JavaScript quantifier ever has a nullable body: `{n,m}` unrolls into alternation-encoded copies, and an unbounded one becomes `(?:empty alternatives | (?:consuming alternatives)+ | ...)`. One Rust group can end up as several JS groups, resolved by priority at match time |
 | alternation, concatenation, the empty pattern | identical; leftmost-first alternation preference is the same in both languages |
 
 ## Rejected constructs
@@ -91,11 +105,17 @@ Error contains: `has no JavaScript equivalent`
 
 `Grapheme_Cluster_Break`, `Word_Break`, `Sentence_Break`, `Age` and a handful of other properties are absent from ECMA-262, and supplying them would mean shipping code-point tables.
 
-### `(?:a?)*`
+### `(?:a*b*?)*`
 
-Error contains: `a repetition whose body can match the empty string`
+Error contains: `a repetition whose body prefers to match the empty string before consuming`
 
-`regex` (like Perl) lets an empty iteration happen and ends the loop there; JavaScript treats it as a failure and backtracks into the body's other alternatives. `(?:|a)*` matches `""` in Rust and `"a"` in JS. The two are not reconcilable by rewriting, so the pattern is refused rather than silently mismatched. A body that always matches exactly the empty string and captures nothing (`(?:\b)*`) is fine, as is any quantifier that can only run once.
+Nullable repetition bodies are rewritten rather than refused (see the table above), but one shape resists it. Upstream can leave the loop in the *middle* of an iteration, as soon as what is left of the body has an empty alternative it prefers to a consuming one: `(?:a*b*?)*` over `"ab"` matches `"a"`, because after the `a` the lazy `b*?` prefers to stop. A JavaScript quantifier has nowhere to put an exit that sits halfway through its own body, so a body that can reach that state -- a nullable, empty-first subexpression after something that consumes -- is refused instead. An unbounded *lazy* quantifier anywhere in the body (`(?:\w*?|x)+?`) is refused for the mirror image: upstream will not re-enter the body through a loop the current iteration is already inside, so that loop grows the iteration it is in instead of starting another one.
+
+### `(?:(?:a|b|){0,20}){0,20}`
+
+Error contains: `expands to too many alternatives to emit`
+
+The rewrite for a nullable repetition body distributes concatenation over its factors' alternatives and unrolls `{n,m}` into `m` copies, both of which can blow up. Past a fixed budget the pattern is refused rather than turned into megabytes of `RegExp` source -- this is the one place `size_limit` has a meaning on the web backend.
 
 ### `(?:(a)|b)+`
 

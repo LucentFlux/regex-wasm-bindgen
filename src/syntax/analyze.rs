@@ -14,19 +14,78 @@ pub enum CaseMode {
     PerNode,
 }
 
+/// Rust capture index -> the JS capture indices it may live in, plus the name
+/// table.
+///
+/// Usually the mapping is the identity: both languages number by opening
+/// parenthesis, and most of what we emit is a one-for-one transcription. The
+/// nullable-repetition fill (`emit::fill`) breaks that -- it duplicates the
+/// body of a repetition, so one Rust group can end up spelled as several JS
+/// groups, of which at most a few participate in any given match. Each Rust
+/// group therefore maps to a *priority list*: the first entry that participated
+/// is the one whose span upstream would have reported.
+///
+/// The lists are stored flat rather than as a `Vec<Vec<u32>>`: a `Vec` per
+/// group is an allocation per group for a list that is one element long in
+/// almost every pattern.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupMap {
-    pub to_js: Vec<u32>,
+    /// Every group's candidates, concatenated.
+    to_js: Vec<u32>,
+    /// `starts[k]..starts[k + 1]` is group `k`'s slice of `to_js`. One longer
+    /// than the number of groups.
+    starts: Vec<u32>,
     pub names: Vec<Option<String>>,
 }
 
 impl GroupMap {
+    /// Builds the map from the `(rust group, JS group)` pairs the emitter
+    /// recorded, which are already in priority order.
+    pub fn new(names: Vec<Option<String>>, caps: &[(u32, u32)]) -> GroupMap {
+        let mut to_js = Vec::with_capacity(names.len());
+        let mut starts = Vec::with_capacity(names.len() + 1);
+        starts.push(0);
+        for k in 0..names.len() as u32 {
+            // Group 0 is the whole match, which is JS group 0 and is never
+            // emitted as a parenthesis.
+            if k == 0 {
+                to_js.push(0);
+            } else {
+                for &(rust, js) in caps {
+                    if rust == k {
+                        to_js.push(js);
+                    }
+                }
+            }
+            starts.push(to_js.len() as u32);
+        }
+        GroupMap {
+            to_js,
+            starts,
+            names,
+        }
+    }
+
     pub fn len(&self) -> usize {
-        self.to_js.len()
+        self.starts.len() - 1
     }
 
     pub fn is_empty(&self) -> bool {
-        self.to_js.is_empty()
+        self.len() == 0
+    }
+
+    /// The JS groups Rust group `k` may live in, most-preferred first. A group
+    /// that survives to a match participates in exactly one of them; a group
+    /// upstream deleted along with a `{0}` repetition participates in none, and
+    /// reads as unset either way.
+    pub fn candidates(&self, k: usize) -> &[u32] {
+        // `get` rather than `[lo..hi]`: a slice range that is out of bounds
+        // panics with a *formatted* message, which is what would drag
+        // `core::fmt` into every web binary (`syntax::fmt`, and the symbol
+        // check in `ci/size-report.sh`).
+        let lo = self.starts.get(k).copied().unwrap_or(0) as usize;
+        let hi = self.starts.get(k + 1).copied().unwrap_or(0) as usize;
+        self.to_js.get(lo..hi).unwrap_or(&[])
     }
 
     pub fn index_of_name(&self, name: &str) -> Option<usize> {
@@ -39,6 +98,11 @@ pub const SUCCEEDS: u8 = 1 << 1;
 pub const EMPTY: u8 = 1 << 2;
 pub const CAPTURES: u8 = 1 << 3;
 pub const CONDITIONAL: u8 = 1 << 4;
+/// Do all of its empty alternatives come after all of its consuming ones?
+/// Trivially so when it is never empty, or never anything else. This is what
+/// decides whether a nullable repetition body can be rewritten at all
+/// (`emit::check_tail`).
+pub const EMPTY_LAST: u8 = 1 << 5;
 
 pub struct Props(Vec<u8>);
 
@@ -54,7 +118,10 @@ impl Props {
 
 pub struct Analysis {
     pub case_mode: CaseMode,
-    pub groups: GroupMap,
+    /// The capture names, indexed by Rust group, already truncated to the
+    /// groups upstream keeps. The emitter turns this into a [`GroupMap`] once
+    /// it knows which JS groups each one landed in.
+    pub names: Vec<Option<String>>,
     pub static_explicit_captures_len: Option<usize>,
     pub props: Props,
 }
@@ -105,10 +172,7 @@ pub fn analyze(pattern: &str, parsed: &Parsed, opts: &Options) -> Result<Analysi
 
     Ok(Analysis {
         case_mode,
-        groups: GroupMap {
-            to_js: (0..live_len as u32).collect(),
-            names,
-        },
+        names,
         static_explicit_captures_len,
         props,
     })
@@ -119,7 +183,7 @@ fn fold(tape: &Tape) -> Props {
     let mut props = vec![0u8; nodes.len()];
     for (i, node) in nodes.iter().enumerate() {
         let i = i as u32;
-        let structural = NULLABLE | SUCCEEDS | EMPTY;
+        let structural = NULLABLE | SUCCEEDS | EMPTY | EMPTY_LAST;
         let bits = match node.kind {
             NodeKind::Empty => NULLABLE | SUCCEEDS | EMPTY,
             NodeKind::Assertion => NULLABLE | EMPTY,
@@ -131,6 +195,11 @@ fn fold(tape: &Tape) -> Props {
                 let dead = max == Some(0);
                 let body = props[(i - 1) as usize];
                 let mut bits = 0;
+                // A lazy quantifier that may run zero times prefers the empty
+                // alternative first.
+                if node.has(GREEDY) || min > 0 {
+                    bits |= body & EMPTY_LAST;
+                }
                 if min == 0 || body & NULLABLE != 0 {
                     bits |= NULLABLE;
                 }
@@ -158,11 +227,15 @@ fn fold(tape: &Tape) -> Props {
                 if bits & CAPTURES != 0 {
                     bits |= CONDITIONAL;
                 }
+                if all & EMPTY_LAST != 0 && empties_trail(tape, &props, i) {
+                    bits |= EMPTY_LAST;
+                }
                 bits
             }
             _ => 0,
         };
-        props[i as usize] = bits;
+        let pure = bits & NULLABLE == 0 || bits & EMPTY != 0;
+        props[i as usize] = if pure { bits | EMPTY_LAST } else { bits };
     }
     Props(props)
 }
@@ -176,6 +249,20 @@ fn combine(tape: &Tape, props: &[u8], i: u32) -> (u8, u8) {
         any |= bits;
     }
     (all, any)
+}
+
+/// Once a branch of the alternation `i` can match empty, is every later branch
+/// always empty? Otherwise a consuming alternative sits behind an empty one.
+fn empties_trail(tape: &Tape, props: &[u8], i: u32) -> bool {
+    let mut consuming_after = false;
+    for c in tape.children_rev(i) {
+        let bits = props.get(c as usize).copied().unwrap_or(0);
+        if bits & NULLABLE != 0 && consuming_after {
+            return false;
+        }
+        consuming_after = consuming_after || bits & EMPTY == 0;
+    }
+    true
 }
 
 fn static_captures(tape: &Tape) -> Option<usize> {
@@ -352,28 +439,18 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    // JS clears captures each iteration (fails on `CONDITIONAL`). This runs on the original
+    // pattern, before any of `emit`'s rewrites. The nullable-repetition fill relies on it: it
+    // maps one Rust group onto several JS ones and resolves them by "first participating wins",
+    // which is upstream's overwrite rule only because every path through the body sets every
+    // group in it.
     fn check_repeat(&self, i: u32, node: &Node) -> Result<(), Error> {
-        let (min, max) = node.bounds();
-        let body = self.props.get(self.tape.only_child(i));
-        // JS clears captures each iteration (fails on `CONDITIONAL`), and treats empty
-        // iterations as failure/backtracking (`max == Some(min)`, lazy `E??`, infallible
-        // greedy `E?`, and capture-free zero-width bodies are exempt).
-        if max.map_or(true, |max| max > 1) && body & CONDITIONAL != 0 {
+        let (_, max) = node.bounds();
+        let body = self.tape.only_child(i);
+        if max.map_or(true, |max| max > 1) && self.props.has(body, CONDITIONAL) {
             return self.err(node.span, ErrorCode::RepeatConditionalCapture);
         }
-        if body & NULLABLE == 0 {
-            return Ok(());
-        }
-        if max == Some(min) {
-            return Ok(());
-        }
-        if min == 0 && max == Some(1) && (!node.has(GREEDY) || body & SUCCEEDS != 0) {
-            return Ok(());
-        }
-        if body & EMPTY != 0 && body & CAPTURES == 0 {
-            return Ok(());
-        }
-        self.err(node.span, ErrorCode::RepeatNullableBody)
+        Ok(())
     }
 
     fn check_class(&mut self, i: u32) -> Result<(), Error> {

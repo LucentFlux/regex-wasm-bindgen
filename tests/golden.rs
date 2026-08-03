@@ -70,6 +70,21 @@ fn cases() -> Vec<(&'static str, Options)> {
         (r"\b*", d()),
         ("a{0}", d()),
         ("(a){0}(b)", d()),
+        ("(a*)*", d()),
+        ("(a*)+", d()),
+        ("(a*)*?", d()),
+        ("(a*){2,}", d()),
+        ("(?:|a)*", d()),
+        ("(?:a|)*", d()),
+        ("(a*|b)*", d()),
+        ("(^)*", d()),
+        ("(^$)*", d()),
+        ("X(.?){0,3}Y", d()),
+        ("X(.?){2,3}Y", d()),
+        ("a(b*(X|$))?", d()),
+        ("(?m)(?:^|a)+", d()),
+        ("(?:(?:.*)*)=", d()),
+        ("(?:a*b*?)*", d()),
         ("(?i)abc", d()),
         ("(?i)é", d()),
         ("(?i:abc)def", d()),
@@ -114,6 +129,15 @@ fn render() -> String {
                 let _ = writeln!(out, "source:  {}", p.source);
                 let _ = writeln!(out, "flags:   {}", p.flags);
                 let _ = writeln!(out, "groups:  {:?}", p.groups.names);
+                // Only when a rewrite made it interesting: the mapping is the
+                // identity for every pattern that is transcribed rather than
+                // restructured.
+                let js: Vec<Vec<u32>> = (0..p.groups.len())
+                    .map(|k| p.groups.candidates(k).to_vec())
+                    .collect();
+                if js.iter().enumerate().any(|(k, c)| c != &[k as u32]) {
+                    let _ = writeln!(out, "js:      {:?}", js);
+                }
                 let _ = writeln!(out, "static:  {:?}", p.static_explicit_captures_len);
             }
             Err(e) => {
@@ -279,11 +303,23 @@ fn render_support_md() -> String {
          The rejection list at the bottom is complete: everything else in the grammar\n\
          translates.\n\n\
          > **Note on DESIGN.md 5.5.** The design predicted two rejection rows. Two more\n\
-         > were found by the differential fuzzer during implementation -- the nullable\n\
-         > repetition and repeated-capture rows below. Both are places where JavaScript\n\
-         > and `regex` genuinely disagree about quantifiers, which DESIGN.md 5.3's\n\
-         > semantics argument did not account for. Neither is reconcilable by rewriting,\n\
-         > so they are refused loudly rather than left to mismatch silently.\n",
+         > were found by the differential fuzzer during implementation -- nullable\n\
+         > repetition bodies and repeated conditional captures. Both are places where\n\
+         > JavaScript and `regex` genuinely disagree about quantifiers, which\n\
+         > DESIGN.md 5.3's semantics argument did not account for.\n\
+         >\n\
+         > The nullable-repetition row was refused outright at first, on the grounds\n\
+         > that the disagreement was not reconcilable by rewriting. That was wrong: it\n\
+         > is, for everything except the one shape below, by never emitting a\n\
+         > JavaScript quantifier with a nullable body at all. That rewrite is now the\n\
+         > \"repetition whose body can match the empty string\" row above, and it took 89\n\
+         > entries off the vendored suite's skip list.\n\n\
+         > **Caveat: backtracking.** The rewrite can turn a pattern into a shape that\n\
+         > backtracks catastrophically -- `(?:(?:.*)*)=` comes out shaped like\n\
+         > `(?:(?:[^\\n]+)+|)=`, and a haystack with no `=` in it makes a JS engine\n\
+         > work exponentially hard. This backend has never promised upstream's\n\
+         > linear-time guarantee (see the README), but these patterns used to be\n\
+         > refused rather than slow, so it is worth saying plainly.\n",
     );
     for (section, rows) in matrix::SUPPORTED {
         let _ = write!(out, "\n## {}\n\n", section);

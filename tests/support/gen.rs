@@ -246,7 +246,10 @@ impl Generator {
     }
 
     fn concat(&mut self) -> String {
-        let n = if self.rng.chance(8) {
+        // An empty alternation branch makes everything around it nullable, and
+        // a nullable body under a quantifier is the shape `emit::fill` rewrites
+        // -- the subtlest thing the emitter does, so it is worth reaching often.
+        let n = if self.rng.chance(4) {
             0
         } else {
             1 + self.rng.below(3)

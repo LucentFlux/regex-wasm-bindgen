@@ -90,7 +90,8 @@ error_codes! {
     LineTerminatorNotAscii: Syntax = "invalid line terminator, must be ASCII";
     UnicodeNotAllowed: Syntax = "Unicode not allowed here";
     RepeatConditionalCapture: Unsupported = "a repeated group containing a capture that some alternative leaves unset is not supported (JavaScript clears capture groups on every iteration)";
-    RepeatNullableBody: Unsupported = "a repetition whose body can match the empty string is not supported (JavaScript abandons empty iterations instead of ending the loop)";
+    RepeatEmptyOrder: Unsupported = "a repetition whose body prefers to match the empty string before consuming is not supported (the loop can end mid-iteration, which no JavaScript quantifier expresses)";
+    RepeatFillTooLarge: Unsupported = "a repetition whose body can match the empty string expands to too many alternatives to emit";
     FoldNonAscii: Unsupported = "scoped case-insensitivity over non-ASCII text is not supported";
     FoldNonAsciiChar: Unsupported = "scoped case-insensitivity over non-ASCII text (U+", ") is not supported";
     FoldPropClass: Unsupported = "scoped case-insensitivity over a Unicode property class is not supported";
@@ -265,7 +266,8 @@ mod tests {
             unsupported,
             [
                 ErrorCode::RepeatConditionalCapture,
-                ErrorCode::RepeatNullableBody,
+                ErrorCode::RepeatEmptyOrder,
+                ErrorCode::RepeatFillTooLarge,
                 ErrorCode::FoldNonAscii,
                 ErrorCode::FoldNonAsciiChar,
                 ErrorCode::FoldPropClass,

@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use regex_wasm_bindgen::__internal::{transpile, Error, OffsetMap, Options};
+use regex_wasm_bindgen::__internal::{transpile, Error, GroupMap, OffsetMap, Options};
 
 #[derive(Clone, Debug)]
 pub struct JsCase {
@@ -14,6 +14,22 @@ pub struct JsCase {
 }
 
 pub type Spans = Vec<Option<(usize, usize)>>;
+
+/// Turns the shim's *JavaScript* group spans into Rust ones.
+///
+/// The runtime does the same thing (`web/runtime.rs`), and for the same reason:
+/// a rewrite can spell one Rust group as several JS groups, of which the first
+/// participating candidate is the one upstream would have reported.
+pub fn resolve_groups(spans: &Spans, groups: &GroupMap) -> Spans {
+    (0..groups.len())
+        .map(|k| {
+            groups
+                .candidates(k)
+                .iter()
+                .find_map(|&j| spans.get(j as usize).copied().flatten())
+        })
+        .collect()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsOutcome {

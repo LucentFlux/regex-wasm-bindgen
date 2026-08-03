@@ -631,3 +631,109 @@ pattern = '((a)(b(c)))'
 haystack = 'abc'
 matches = [[0, 3]]
 captures = [[[0, 3], [0, 3], [0, 1], [1, 3], [2, 3]]]
+
+# ------------------------------------------- nullable repetition bodies
+
+# `emit::fill` rewrites these rather than refusing them, and the rewrite maps
+# one Rust group onto several JS ones -- so the *web* leg is what proves the
+# runtime resolves them the way upstream would have reported them.
+
+[[test]]
+name = "nullable-star-captured"
+pattern = '(a*)*'
+haystack = 'aab'
+matches = [[0, 2], [3, 3]]
+captures = [[[0, 2], [0, 2]], [[3, 3], [3, 3]]]
+
+[[test]]
+name = "nullable-star-captured-empty"
+pattern = '(a*)*(x)'
+haystack = 'x'
+matches = [[0, 1]]
+captures = [[[0, 1], [0, 0], [0, 1]]]
+
+[[test]]
+name = "nullable-plus-captured"
+pattern = '(a*)+'
+haystack = 'aaaaaax'
+matches = [[0, 6], [7, 7]]
+captures = [[[0, 6], [0, 6]], [[7, 7], [7, 7]]]
+
+[[test]]
+name = "nullable-empty-first-alternative"
+pattern = '(?:|a)*'
+haystack = 'aaa'
+matches = [[0, 0], [1, 1], [2, 2], [3, 3]]
+
+[[test]]
+name = "nullable-empty-last-alternative"
+pattern = '(?:a|)*'
+haystack = 'aaa'
+matches = [[0, 3]]
+
+[[test]]
+name = "nullable-alternation-branch"
+pattern = '(a*|b)*'
+haystack = 'ab'
+matches = [[0, 2]]
+captures = [[[0, 2], [1, 2]]]
+
+[[test]]
+name = "nullable-bounded-unroll"
+pattern = 'X(.?){0,8}Y'
+haystack = 'X1234567Y'
+matches = [[0, 9]]
+captures = [[[0, 9], [8, 8]]]
+
+[[test]]
+name = "nullable-unbounded-vs-bounded"
+pattern = 'X(.?){0,}Y'
+haystack = 'X1234567Y'
+matches = [[0, 9]]
+captures = [[[0, 9], [7, 8]]]
+
+[[test]]
+name = "nullable-min-copies"
+pattern = 'X(.?){7,8}Y'
+haystack = 'X1234567Y'
+matches = [[0, 9]]
+captures = [[[0, 9], [8, 8]]]
+
+[[test]]
+name = "nullable-greedy-optional-group"
+pattern = 'a(b*(X|$))?'
+haystack = 'abcbX'
+matches = [[0, 1]]
+captures = [[[0, 1], [-1, -1], [-1, -1]]]
+
+[[test]]
+name = "nullable-always-empty-captured"
+pattern = '(^$)*'
+haystack = 'abc'
+matches = [[0, 0], [1, 1], [2, 2], [3, 3]]
+captures = [[[0, 0], [-1, -1]], [[1, 1], [-1, -1]], [[2, 2], [-1, -1]], [[3, 3], [-1, -1]]]
+
+[[test]]
+name = "nullable-multiline-anchor-branch"
+pattern = '(?m)(?:^|a)+'
+haystack = "a\naaa\n"
+matches = [[0, 0], [2, 2], [3, 5], [6, 6]]
+
+[[test]]
+name = "nullable-nested-star"
+pattern = '(?:(?:.*)*)='
+haystack = 'a=b'
+matches = [[0, 2]]
+
+[[test]]
+name = "nullable-lazy-star"
+pattern = '(?:(?:.?)*?)='
+haystack = 'a=b'
+matches = [[0, 2]]
+
+[[test]]
+name = "nullable-doubled-group"
+pattern = '((a*|b))*'
+haystack = 'ab'
+matches = [[0, 2]]
+captures = [[[0, 2], [1, 2], [1, 2]]]

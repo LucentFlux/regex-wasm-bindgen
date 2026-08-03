@@ -6,11 +6,11 @@ mod gen;
 
 use std::fmt::Write as _;
 
-use regex_wasm_bindgen::__internal::{interpolate, transpile, Options};
+use regex_wasm_bindgen::__internal::{interpolate, transpile, GroupMap, Options};
 use regex_wasm_bindgen::{Regex, RegexBuilder};
 
 use gen::{Generator, Rng};
-use support::{js_case, run_js, JsOutcome, Spans};
+use support::{js_case, resolve_groups, run_js, JsOutcome, Spans};
 
 const BATCH: usize = 512;
 
@@ -206,6 +206,80 @@ fn run_fixed_corpus(report: &mut Report) {
         "((a)(b(c)))",
         "(a|b)+",
         "(?:a|b)*c",
+        // nullable repetition bodies, which are rewritten rather than
+        // quantified (`emit::fill`). Every shape the vendored upstream suite
+        // exercises, plus the neighbours that shape borders on.
+        "(a*)*",
+        "(a*)+",
+        "(a*)*?",
+        "(a*)+?",
+        "(a*)*b",
+        "(a*)*(b)",
+        "(a*)*a",
+        "([a]*)*",
+        "([^b]*)*",
+        "(a*|b)*",
+        "((a*|b))*",
+        "(?:a|)*",
+        "(?:|a)*",
+        "(?:|a)+",
+        "(?:|a)*b",
+        "(?:a?)*",
+        "(?:a??)*",
+        "(?:a*)*",
+        "(?:a*?)*",
+        "(?:(?:.*)*)=",
+        "(?:(?:.?)*)=",
+        "(?:(?:.*)+)=",
+        "(?:(?:.?)+)=",
+        "(?:(?:.*){1,2})=",
+        "(?:(?:.*){1,})=",
+        "(?:(?:.*)*?)=",
+        "(?:(?:.?)*?)=",
+        "(?:(?:.*)+?)=",
+        "(?:(?:.?)+?)=",
+        "(?:(?:.*){1,2}?)=",
+        "(?:(?:.*){1,}?)=",
+        "(a*){2,}",
+        "(a*){2,4}",
+        "(a*){0,2}",
+        "(^)*",
+        "(^$)*",
+        "(?:\\b)*",
+        "(?:\\b|a)*",
+        "(?:\\B|a)+",
+        "(?:$|a)*",
+        "(?:a|$)*",
+        "(?m)(?:^|a)+",
+        "(?m)(?:^|a)*",
+        "(?:^|a)+",
+        "(?R)(?:^|a)*",
+        "(?Rm)(?:^|a)+",
+        "X(.?){0,}Y",
+        "X(.?){1,}Y",
+        "X(.?){2,}Y",
+        "X(.?){0,8}Y",
+        "X(.?){1,8}Y",
+        "X(.?){7,8}Y",
+        "a(b*(X|$))?",
+        "a(b*(X|$))??",
+        "(?:(?-u:\\B)|(?su:.))+",
+        "(?:\\b|x|$)*",
+        "(?:a*b*)*",
+        "(?:a*|b*)*",
+        "(?:(a)|)*",
+        "(?:(a)|)+",
+        "((a*)(b*))*",
+        "(?:a{0,2})*",
+        "(?:a{0,2}){0,2}",
+        // The two shapes the rewrite refuses, and their nearest accepted
+        // neighbours: seeds 777 and 999983 found each of them as a mismatch.
+        "(?:a*b*?)*",
+        "(?:a*b*)*?",
+        "(?:b*?a{0,3})*",
+        "(?:\\w*?|x)+?",
+        "(?:\\w*|x)+?",
+        "(?:a*?)*",
     ];
     let haystacks: &[&str] = &[
         "",
@@ -279,8 +353,9 @@ type Case = (String, Options, String);
 
 fn compare_all(cases: &[Case], report: &mut Report) {
     let mut js_cases = Vec::new();
-    // Third element: the capture-slot count we claim; JS still reports slots for `{0}` groups upstream deletes.
-    let mut live: Vec<(&Case, Regex, usize)> = Vec::new();
+    // The third element is the Rust-group -> JS-group map: the shim reports
+    // every JS group, and a rewrite can spell one Rust group as several.
+    let mut live: Vec<(&Case, Regex, GroupMap)> = Vec::new();
 
     for case in cases {
         let (pattern, opts, haystack) = case;
@@ -307,7 +382,7 @@ fn compare_all(cases: &[Case], report: &mut Report) {
             (Ok(re), Ok(program)) => match js_case(pattern, opts, haystack, None) {
                 Ok(jc) => {
                     js_cases.push(jc);
-                    live.push((case, re, program.groups.len()));
+                    live.push((case, re, program.groups));
                 }
                 Err(e) => report.fail(format!("transpile became unstable: {}", e)),
             },
@@ -317,18 +392,18 @@ fn compare_all(cases: &[Case], report: &mut Report) {
     let outcomes = run_js(&js_cases);
     for ((case, re, groups), outcome) in live.into_iter().zip(outcomes) {
         report.compared += 1;
-        if re.captures_len() != groups {
+        if re.captures_len() != groups.len() {
             report.fail(describe(
                 case,
                 &format!(
                     "captures_len: upstream {} vs web {}",
                     re.captures_len(),
-                    groups
+                    groups.len()
                 ),
             ));
             continue;
         }
-        if let Some(msg) = compare_one(case, &re, &outcome, groups) {
+        if let Some(msg) = compare_one(case, &re, &outcome, &groups) {
             report.fail(msg);
         }
     }
@@ -349,7 +424,7 @@ fn build_upstream(pattern: &str, opts: &Options) -> Result<Regex, regex_wasm_bin
         .build()
 }
 
-fn compare_one(case: &Case, re: &Regex, outcome: &JsOutcome, groups: usize) -> Option<String> {
+fn compare_one(case: &Case, re: &Regex, outcome: &JsOutcome, groups: &GroupMap) -> Option<String> {
     let (_, _, haystack) = case;
     let (is_match, matches) = match outcome {
         JsOutcome::Error(msg) => {
@@ -364,7 +439,7 @@ fn compare_one(case: &Case, re: &Regex, outcome: &JsOutcome, groups: usize) -> O
     };
     let matches: &Vec<Spans> = &matches
         .iter()
-        .map(|m| m.iter().copied().take(groups).collect())
+        .map(|m| resolve_groups(m, groups))
         .collect::<Vec<Spans>>();
 
     let want_is_match = re.is_match(haystack);
