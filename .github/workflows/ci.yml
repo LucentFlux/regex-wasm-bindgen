@@ -73,3 +73,19 @@ jobs:
       - uses: taiki-e/install-action@v2
         with: { tool: "wasm-bindgen-cli@0.2.126,wasm-opt" }
       - run: ./ci/size-report.sh
+
+  bench-report:
+    # Times the size probe against both engines under Node and posts the
+    # comparison to the job summary. Speed is the accepted cost of the size win
+    # (README "Speed"), so the cost is measured on every PR rather than left as
+    # folklore. Advisory: the only failure is the engines disagreeing on the
+    # workload's answers, which would make the timings incomparable.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with: { tool: "wasm-bindgen-cli@0.2.126,wasm-opt" }
+      - run: ./ci/bench-report.sh

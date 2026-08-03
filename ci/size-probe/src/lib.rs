@@ -62,6 +62,17 @@ fn words() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\b\w+\b").unwrap())
 }
 
+/// Leaks a buffer for `ci/bench-report.sh` to write its haystack into. Bench
+/// builds only: the size builds must stay exactly the shipped shape.
+#[cfg(feature = "bench")]
+#[no_mangle]
+pub extern "C" fn bench_alloc(len: usize) -> *mut u8 {
+    let mut buf = Vec::<u8>::with_capacity(len);
+    let ptr = buf.as_mut_ptr();
+    std::mem::forget(buf);
+    ptr
+}
+
 /// # Safety
 /// `ptr`/`len` must describe a valid UTF-8 buffer.
 #[no_mangle]
