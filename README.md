@@ -25,19 +25,22 @@ and runs the real pipeline (`cargo build` → `wasm-bindgen` → `wasm-opt -Oz`)
 
 | Build | `.wasm` | added by the regex engine |
 |---|---:|---:|
-| baseline (no regex engine) | 17 KB | -- |
-| upstream `regex` | 790 KB | 774 KiB |
-| this crate (web backend) | 93 KB | 73 KiB |
+| baseline (no regex engine) | 5 KB | -- |
+| upstream `regex` | 797 KB | 774 KiB |
+| this crate (web backend) | 76 KB | 69 KiB |
 
-**88% smaller.** The number is reported on every PR from the job summary, because binary
+**90% smaller.** The number is reported on every PR from the job summary, because binary
 size is the point of the crate and so is measured rather than assumed. (The "added"
 column depends on how small the baseline build itself gets, which moves with the
 toolchain; the total is the stable figure, and it is the one CI enforces.)
 
-The engine's share splits as roughly 71 KiB of code (parser, emitter, runtime) and 17 KiB
+The engine's share splits as roughly 56 KiB of code (parser, emitter, runtime) and 16 KiB
 of data (mostly the `\p{...}` name table). That is above the 50 KiB budget the design set,
 and shrinking it is the top open item -- see [Status](#status). CI fails above a hard
-ceiling of 130 KiB total, so the figure can only move down from here.
+ceiling of 85 KiB total, so the figure can only move down from here, and it fails if
+`core::fmt::write` reappears in the probe -- the formatting machinery cannot be
+dead-code-eliminated once anything reachable formats, so keeping it out is enforced
+rather than hoped for.
 
 ## Compatibility
 
@@ -131,6 +134,8 @@ src/
     analyze.rs    capture metadata, UTF-8 validity, the case-folding strategy
     emit.rs       Ast -> JsProgram { source, flags, group map }
     unicode.rs    \p{...} name canonicalization (names only, no code points)
+    error.rs      error codes; messages rendered only when asked for
+    fmt.rs        push_dec / push_hex -- the reason nothing here uses format!
   web/          cfg(wasm32-unknown-unknown + feature "js")
     bindings.rs   the JS surface: RegExp, exec, lastIndex, the `d` indices array
     runtime.rs    the compiled-handle registry and the execution loop
@@ -208,9 +213,16 @@ fuzzer runs clean over tens of thousands of generated cases.
 
 Known gaps:
 
-- **Size budget.** 73 KiB added against a 50 KiB target (see above). The remaining gap is
-  code, not data: packing the `\p{...}` alias table took 15.4 KiB down to 5.0 KiB, and
-  what is left is dominated by `format!` in the emitter's string building.
+- **Size budget.** 69 KiB added against a 50 KiB target (see above), of which 56 KiB is
+  code. Packing the `\p{...}` alias table took 15.4 KiB of data down to 5.0 KiB, and
+  building the emitted program and every error message by hand -- no `format!`, so
+  `core::fmt` is not in the binary at all -- took 15 KiB off the total. What is left is
+  the boxed-tree `Ast` and the derive/`Drop`/`Vec` machinery woven through
+  parser → analyze → emit; replacing it with a flat node tape is the next lever, worth an
+  estimated 8-12 KiB. See [issue #6](https://github.com/LucentFlux/regex-wasm-bindgen/issues/6)
+  for the profile the estimate comes from. Of the remainder, ~5 KiB is dlmalloc, which
+  belongs to the final binary rather than to this crate: a smaller allocator
+  (`lol_alloc`, `talc`) is a user-side lever.
 - **`regex::bytes`** is native-only, as designed for this release.
 - **The upstream skip-list is 126 entries long.** All of them are compile-time
   rejections of constructs the web backend deliberately refuses (see `SUPPORT.md`);

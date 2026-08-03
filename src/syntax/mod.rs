@@ -10,6 +10,7 @@ pub mod analyze;
 pub mod ast;
 pub mod emit;
 pub mod error;
+pub mod fmt;
 pub mod parser;
 pub mod unicode;
 
@@ -19,7 +20,7 @@ mod unicode_names;
 pub use crate::syntax::analyze::{CaseMode, GroupMap};
 pub use crate::syntax::ast::{Flags, Options};
 pub use crate::syntax::emit::JsProgram;
-pub use crate::syntax::error::{Error, ErrorKind, UNSUPPORTED_PREFIX};
+pub use crate::syntax::error::{Error, ErrorCode, ErrorKind, UNSUPPORTED_PREFIX};
 pub use crate::syntax::unicode_names::UCD_VERSION;
 
 /// Translates a `regex` pattern into an equivalent JavaScript `RegExp` program.

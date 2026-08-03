@@ -77,7 +77,6 @@ impl Default for Options {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ast {
     /// Matches the empty string. Also the body of e.g. `(?:)` and `a|`.
     Empty,
@@ -91,7 +90,6 @@ pub enum Ast {
     Alternate(Vec<Ast>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Literal {
     pub ch: char,
     pub flags: Flags,
@@ -103,13 +101,11 @@ pub struct Literal {
     pub byte_escape: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dot {
     pub flags: Flags,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Assertion {
     pub kind: AssertionKind,
     pub flags: Flags,
@@ -140,23 +136,21 @@ pub enum AssertionKind {
     WordEndHalf,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Group {
     pub kind: GroupKind,
     pub ast: Box<Ast>,
-    pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GroupKind {
     /// `(...)`, `(?<name>...)`. Named groups are emitted as plain numbered
-    /// groups; the name lives Rust-side (DESIGN.md 7.3).
-    Capture { index: u32, name: Option<String> },
+    /// groups, and the name lives in `Parsed::capture_names` rather than in the
+    /// tree -- nothing downstream of the parser ever needs it here, and a
+    /// `String` per node is what the tree exists to avoid (DESIGN.md 7.3).
+    Capture { index: u32 },
     /// `(?:...)`, `(?flags:...)`
     NonCapturing,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Repeat {
     pub kind: RepeatKind,
     /// Already resolved against `U` (swap_greed); the emitter just appends `?`
@@ -174,20 +168,17 @@ pub enum RepeatKind {
     Range { min: u32, max: Option<u32> },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClassNode {
     pub set: ClassSet,
     pub flags: Flags,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClassSet {
     pub negated: bool,
     pub kind: ClassSetKind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClassSetKind {
     Union(Vec<ClassItem>),
     /// `&&`, `--`, `~~`. All three share one precedence level and associate to
@@ -206,7 +197,6 @@ pub enum SetOp {
     SymmetricDifference,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClassItem {
     Literal(char),
     Range(char, char),
@@ -288,7 +278,6 @@ impl PosixKind {
 }
 
 /// A `\p{...}` query, exactly as written (canonicalization happens at emit).
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prop {
     pub negated: bool,
     pub key: Option<String>,

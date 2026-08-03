@@ -7,13 +7,23 @@
 //! pair of lookarounds over the Unicode word class. The result is that the only
 //! JS flags we ever set are `v`, `d`, `g` and (conditionally) `i`
 //! (DESIGN.md 5.1).
+//!
+//! # Append-only, `format!`-free
+//!
+//! Emission is a single pass that only ever pushes onto one output `String`:
+//! `const` fragments, single characters, and the two numeric helpers in
+//! `syntax::fmt`. No helper returns a `String`, so no node allocates, and --
+//! the reason it is written this way -- nothing here reaches `core::fmt`, whose
+//! `Formatter` machinery is un-DCE-able once a single `format!` survives
+//! because it dispatches through the indirect call table.
 
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::syntax::analyze::{is_cased_char, range_is_cased, Analysis, CaseMode, GroupMap};
 use crate::syntax::ast::*;
-use crate::syntax::error::Error;
+use crate::syntax::error::{Error, ErrorCode};
+use crate::syntax::fmt::{push_dec, push_hex};
 use crate::syntax::unicode::{self, ResolveError, Resolved};
 
 /// A compiled JS program: everything needed to build a `RegExp` and interpret
@@ -45,6 +55,7 @@ const NOT_SPACE: &str = "\\P{White_Space}";
 const SPACE_ASCII: &str = "\\u{9}-\\u{D}\\u{20}";
 const UNASSIGNED: &str = "\\p{General_Category=Unassigned}";
 const EVERY_CHAR: &str = "\\u{0}-\\u{10FFFF}";
+const ASCII_RANGE: &str = "\\u{0}-\\u{7F}";
 
 pub fn emit(
     pattern: &str,
@@ -89,12 +100,8 @@ struct Emitter<'a> {
 }
 
 impl<'a> Emitter<'a> {
-    fn unsupported<T>(&self, span: Span, msg: impl Into<String>) -> Result<T, Error> {
-        Err(Error::unsupported(self.pattern, span, msg))
-    }
-
-    fn err<T>(&self, span: Span, msg: impl Into<String>) -> Result<T, Error> {
-        Err(Error::syntax(self.pattern, span, msg))
+    fn err<T>(&self, span: Span, code: ErrorCode) -> Result<T, Error> {
+        Err(Error::new(self.pattern, span, code))
     }
 
     /// True when this node has to be folded by hand rather than by the flag.
@@ -111,22 +118,10 @@ impl<'a> Emitter<'a> {
             }
             Ast::Literal(ref lit) => self.literal(lit)?,
             Ast::Dot(ref dot) => self.dot(dot)?,
-            Ast::Class(ref cls) => {
-                let s = self.class_node(cls)?;
-                self.out.push_str(&s);
-            }
-            Ast::Assertion(ref a) => {
-                // `^*` is legal in Rust and "Nothing to repeat" in JS, so an
-                // assertion under a quantifier always gets a group to hang off.
-                let s = self.assertion(a)?;
-                if prec == Prec::Atom {
-                    self.out.push_str("(?:");
-                    self.out.push_str(&s);
-                    self.out.push(')');
-                } else {
-                    self.out.push_str(&s);
-                }
-            }
+            Ast::Class(ref cls) => self.class_node(cls)?,
+            // `^*` is legal in Rust and "Nothing to repeat" in JS, so an
+            // assertion under a quantifier always gets a group to hang off.
+            Ast::Assertion(ref a) => self.assertion(a, prec)?,
             Ast::Group(ref g) => {
                 match g.kind {
                     // Named groups are emitted unnamed on purpose: JS identifier
@@ -163,13 +158,19 @@ impl<'a> Emitter<'a> {
                     RepeatKind::ZeroOrOne => self.out.push('?'),
                     RepeatKind::ZeroOrMore => self.out.push('*'),
                     RepeatKind::OneOrMore => self.out.push('+'),
-                    RepeatKind::Range { min, max } => match max {
-                        Some(max) if max == min => {
-                            self.out.push_str(&alloc::format!("{{{}}}", min))
+                    RepeatKind::Range { min, max } => {
+                        self.out.push('{');
+                        push_dec(&mut self.out, min as usize);
+                        match max {
+                            Some(max) if max == min => {}
+                            Some(max) => {
+                                self.out.push(',');
+                                push_dec(&mut self.out, max as usize);
+                            }
+                            None => self.out.push(','),
                         }
-                        Some(max) => self.out.push_str(&alloc::format!("{{{},{}}}", min, max)),
-                        None => self.out.push_str(&alloc::format!("{{{},}}", min)),
-                    },
+                        self.out.push('}');
+                    }
                 }
                 if !r.greedy {
                     self.out.push('?');
@@ -214,25 +215,20 @@ impl<'a> Emitter<'a> {
     fn literal(&mut self, lit: &Literal) -> Result<(), Error> {
         if self.folds_here(&lit.flags) && is_cased_char(lit.ch) {
             let mut chars = Vec::new();
-            fold_char(lit.ch, lit.flags.unicode, &mut chars).map_err(|_| {
-                Error::unsupported(
-                    self.pattern,
-                    lit.span,
-                    "scoped case-insensitivity over non-ASCII text is not supported",
-                )
-            })?;
+            fold_char(lit.ch, lit.flags.unicode, &mut chars)
+                .map_err(|_| Error::new(self.pattern, lit.span, ErrorCode::FoldNonAscii))?;
             if chars.len() == 1 {
-                push_char(&mut self.out, chars[0], false);
+                push_char(&mut self.out, chars[0]);
             } else {
                 self.out.push('[');
                 for c in chars {
-                    push_char(&mut self.out, c, true);
+                    push_char(&mut self.out, c);
                 }
                 self.out.push(']');
             }
             return Ok(());
         }
-        push_char(&mut self.out, lit.ch, false);
+        push_char(&mut self.out, lit.ch);
         Ok(())
     }
 
@@ -244,11 +240,9 @@ impl<'a> Emitter<'a> {
         } else if dot.flags.crlf {
             self.out.push_str("[^\\u{A}\\u{D}]");
         } else {
-            if !self.opts.line_terminator.is_ascii() {
-                return self.err(dot.span, "invalid line terminator, must be ASCII");
-            }
+            self.check_line_terminator(dot.span)?;
             self.out.push_str("[^");
-            push_char(&mut self.out, self.opts.line_terminator as char, true);
+            push_char(&mut self.out, self.opts.line_terminator as char);
             self.out.push(']');
         }
         Ok(())
@@ -256,74 +250,129 @@ impl<'a> Emitter<'a> {
 
     // ------------------------------------------------------------ assertions
 
-    fn assertion(&mut self, a: &Assertion) -> Result<String, Error> {
-        let word = if a.flags.unicode {
-            alloc::format!("[{}]", WORD)
-        } else {
-            alloc::format!("[{}]", WORD_ASCII)
-        };
-        // Everything below is wrapped so that `\b*` -- legal in Rust, and a
-        // syntax error in JS if a lookaround is quantified directly -- still
-        // emits something quantifiable.
-        let s = match a.kind {
-            AssertionKind::StartText => "^".to_string(),
-            AssertionKind::EndText => "$".to_string(),
+    /// Everything below is wrapped under `Prec::Atom` so that `\b*` -- legal in
+    /// Rust, and a syntax error in JS if a lookaround is quantified directly --
+    /// still emits something quantifiable.
+    fn assertion(&mut self, a: &Assertion, prec: Prec) -> Result<(), Error> {
+        // Validated before the first byte goes out, so a rejected pattern never
+        // depends on how far emission happened to get.
+        if matches!(a.kind, AssertionKind::Caret | AssertionKind::Dollar)
+            && a.flags.multi_line
+            && !a.flags.crlf
+        {
+            self.check_line_terminator(a.span)?;
+        }
+        let grouped = prec == Prec::Atom;
+        if grouped {
+            self.out.push_str("(?:");
+        }
+        match a.kind {
+            AssertionKind::StartText => self.out.push('^'),
+            AssertionKind::EndText => self.out.push('$'),
             AssertionKind::Caret => {
                 if !a.flags.multi_line {
-                    "^".to_string()
+                    self.out.push('^');
                 } else if a.flags.crlf {
                     // A line starts after \n, or after a \r that is not part of
                     // a \r\n pair.
-                    "(?:^|(?<=\\u{A})|(?<=\\u{D})(?!\\u{A}))".to_string()
+                    self.out.push_str("(?:^|(?<=\\u{A})|(?<=\\u{D})(?!\\u{A}))");
                 } else {
-                    let t = self.line_terminator(a.span)?;
-                    alloc::format!("(?:^|(?<={}))", t)
+                    self.out.push_str("(?:^|(?<=");
+                    push_char(&mut self.out, self.opts.line_terminator as char);
+                    self.out.push_str("))");
                 }
             }
             AssertionKind::Dollar => {
                 if !a.flags.multi_line {
-                    "$".to_string()
+                    self.out.push('$');
                 } else if a.flags.crlf {
-                    "(?:$|(?=\\u{D})|(?<!\\u{D})(?=\\u{A}))".to_string()
+                    self.out.push_str("(?:$|(?=\\u{D})|(?<!\\u{D})(?=\\u{A}))");
                 } else {
-                    let t = self.line_terminator(a.span)?;
-                    alloc::format!("(?:$|(?={}))", t)
+                    self.out.push_str("(?:$|(?=");
+                    push_char(&mut self.out, self.opts.line_terminator as char);
+                    self.out.push_str("))");
                 }
             }
             AssertionKind::WordBoundary => {
-                alloc::format!("(?:(?<={w})(?!{w})|(?<!{w})(?={w}))", w = word)
+                self.out.push_str("(?:(?<=");
+                self.push_word(&a.flags);
+                self.out.push_str(")(?!");
+                self.push_word(&a.flags);
+                self.out.push_str(")|(?<!");
+                self.push_word(&a.flags);
+                self.out.push_str(")(?=");
+                self.push_word(&a.flags);
+                self.out.push_str("))");
             }
             AssertionKind::NotWordBoundary => {
-                alloc::format!("(?:(?<={w})(?={w})|(?<!{w})(?!{w}))", w = word)
+                self.out.push_str("(?:(?<=");
+                self.push_word(&a.flags);
+                self.out.push_str(")(?=");
+                self.push_word(&a.flags);
+                self.out.push_str(")|(?<!");
+                self.push_word(&a.flags);
+                self.out.push_str(")(?!");
+                self.push_word(&a.flags);
+                self.out.push_str("))");
             }
-            AssertionKind::WordStart => alloc::format!("(?:(?<!{})(?={}))", word, word),
-            AssertionKind::WordEnd => alloc::format!("(?:(?<={})(?!{}))", word, word),
-            AssertionKind::WordStartHalf => alloc::format!("(?:(?<!{}))", word),
-            AssertionKind::WordEndHalf => alloc::format!("(?:(?!{}))", word),
-        };
-        Ok(s)
+            AssertionKind::WordStart => {
+                self.out.push_str("(?:(?<!");
+                self.push_word(&a.flags);
+                self.out.push_str(")(?=");
+                self.push_word(&a.flags);
+                self.out.push_str("))");
+            }
+            AssertionKind::WordEnd => {
+                self.out.push_str("(?:(?<=");
+                self.push_word(&a.flags);
+                self.out.push_str(")(?!");
+                self.push_word(&a.flags);
+                self.out.push_str("))");
+            }
+            AssertionKind::WordStartHalf => {
+                self.out.push_str("(?:(?<!");
+                self.push_word(&a.flags);
+                self.out.push_str("))");
+            }
+            AssertionKind::WordEndHalf => {
+                self.out.push_str("(?:(?!");
+                self.push_word(&a.flags);
+                self.out.push_str("))");
+            }
+        }
+        if grouped {
+            self.out.push(')');
+        }
+        Ok(())
     }
 
-    fn line_terminator(&self, span: Span) -> Result<String, Error> {
+    fn push_word(&mut self, flags: &Flags) {
+        self.out.push('[');
+        self.out
+            .push_str(if flags.unicode { WORD } else { WORD_ASCII });
+        self.out.push(']');
+    }
+
+    /// The `.`/`(?m)^` rewrites splice the line terminator into the emitted
+    /// program literally, so a non-ASCII one has no spelling here.
+    fn check_line_terminator(&self, span: Span) -> Result<(), Error> {
         if !self.opts.line_terminator.is_ascii() {
-            return self.err(span, "invalid line terminator, must be ASCII");
+            return self.err(span, ErrorCode::LineTerminatorNotAscii);
         }
-        let mut s = String::new();
-        push_char(&mut s, self.opts.line_terminator as char, false);
-        Ok(s)
+        Ok(())
     }
 
     // --------------------------------------------------------------- classes
 
-    fn class_node(&mut self, cls: &ClassNode) -> Result<String, Error> {
+    fn class_node(&mut self, cls: &ClassNode) -> Result<(), Error> {
         let fold = self.folds_here(&cls.flags);
         // A single non-negated `\p{...}`-style item needs no brackets, which
         // keeps the common `\d` / `\w` cases readable in golden tests.
         if !cls.set.negated && !fold {
             if let ClassSetKind::Union(ref items) = cls.set.kind {
-                if let [item] = &items[..] {
-                    if let Some(atom) = self.atomic_item(item, &cls.flags)? {
-                        return Ok(atom);
+                if let [ref item] = items[..] {
+                    if self.atomic_item(item, &cls.flags)? {
+                        return Ok(());
                     }
                 }
             }
@@ -331,36 +380,59 @@ impl<'a> Emitter<'a> {
         self.class_set(&cls.set, &cls.flags, fold)
     }
 
-    /// The bracket-free spelling of an item, when it has one.
-    fn atomic_item(&self, item: &ClassItem, flags: &Flags) -> Result<Option<String>, Error> {
-        Ok(match *item {
-            ClassItem::Perl { kind, negated } if flags.unicode => Some(match (kind, negated) {
-                (PerlKind::Digit, false) => DIGIT.to_string(),
-                (PerlKind::Digit, true) => NOT_DIGIT.to_string(),
-                (PerlKind::Space, false) => SPACE.to_string(),
-                (PerlKind::Space, true) => NOT_SPACE.to_string(),
-                (PerlKind::Word, false) => alloc::format!("[{}]", WORD),
-                (PerlKind::Word, true) => alloc::format!("[^{}]", WORD),
-            }),
+    /// Writes the bracket-free spelling of an item when it has one, reporting
+    /// whether it did. Nothing is written when it did not, so the caller can
+    /// fall back to the bracketed form.
+    fn atomic_item(&mut self, item: &ClassItem, flags: &Flags) -> Result<bool, Error> {
+        match *item {
+            ClassItem::Perl { kind, negated } if flags.unicode => {
+                match (kind, negated) {
+                    (PerlKind::Digit, false) => self.out.push_str(DIGIT),
+                    (PerlKind::Digit, true) => self.out.push_str(NOT_DIGIT),
+                    (PerlKind::Space, false) => self.out.push_str(SPACE),
+                    (PerlKind::Space, true) => self.out.push_str(NOT_SPACE),
+                    (PerlKind::Word, negated) => {
+                        self.out.push('[');
+                        if negated {
+                            self.out.push('^');
+                        }
+                        self.out.push_str(WORD);
+                        self.out.push(']');
+                    }
+                }
+                Ok(true)
+            }
             ClassItem::Prop(ref p) => match self.resolve_prop(p)? {
-                Resolved::Prop(body) => Some(alloc::format!(
-                    "\\{}{{{}}}",
-                    if p.negated { 'P' } else { 'p' },
-                    body
-                )),
-                _ => None,
+                Resolved::Prop { key, spelling } => {
+                    self.push_prop(p.negated, key, spelling);
+                    Ok(true)
+                }
+                _ => Ok(false),
             },
-            _ => None,
-        })
+            _ => Ok(false),
+        }
     }
 
-    fn class_set(&mut self, set: &ClassSet, flags: &Flags, fold: bool) -> Result<String, Error> {
-        let body = self.class_kind_body(&set.kind, flags, fold)?;
-        Ok(if set.negated {
-            alloc::format!("[^{}]", body)
-        } else {
-            alloc::format!("[{}]", body)
-        })
+    fn push_prop(&mut self, negated: bool, key: &str, spelling: &str) {
+        self.out.push('\\');
+        self.out.push(if negated { 'P' } else { 'p' });
+        self.out.push('{');
+        if !key.is_empty() {
+            self.out.push_str(key);
+            self.out.push('=');
+        }
+        self.out.push_str(spelling);
+        self.out.push('}');
+    }
+
+    fn class_set(&mut self, set: &ClassSet, flags: &Flags, fold: bool) -> Result<(), Error> {
+        self.out.push('[');
+        if set.negated {
+            self.out.push('^');
+        }
+        self.class_kind_body(&set.kind, flags, fold)?;
+        self.out.push(']');
+        Ok(())
     }
 
     /// The *contents* of a bracketed class (no surrounding brackets).
@@ -369,32 +441,45 @@ impl<'a> Emitter<'a> {
         kind: &ClassSetKind,
         flags: &Flags,
         fold: bool,
-    ) -> Result<String, Error> {
+    ) -> Result<(), Error> {
         match *kind {
             ClassSetKind::Union(ref items) => {
-                let mut out = String::new();
                 for item in items {
-                    out.push_str(&self.class_item(item, flags, fold)?);
+                    self.class_item(item, flags, fold)?;
                 }
-                Ok(out)
             }
             ClassSetKind::BinOp {
                 op,
                 ref lhs,
                 ref rhs,
-            } => {
-                let l = self.class_operand(lhs, flags, fold)?;
-                let r = self.class_operand(rhs, flags, fold)?;
-                Ok(match op {
-                    SetOp::Intersection => alloc::format!("{}&&{}", l, r),
-                    SetOp::Difference => alloc::format!("{}--{}", l, r),
-                    // `v` mode has no `~~`; (A--B) | (B--A) is the same set.
-                    SetOp::SymmetricDifference => {
-                        alloc::format!("[{}--{}][{}--{}]", l, r, r, l)
-                    }
-                })
-            }
+            } => match op {
+                SetOp::Intersection => {
+                    self.class_operand(lhs, flags, fold)?;
+                    self.out.push_str("&&");
+                    self.class_operand(rhs, flags, fold)?;
+                }
+                SetOp::Difference => {
+                    self.class_operand(lhs, flags, fold)?;
+                    self.out.push_str("--");
+                    self.class_operand(rhs, flags, fold)?;
+                }
+                // `v` mode has no `~~`; (A--B) | (B--A) is the same set. Each
+                // operand appears twice in the output either way, so emitting
+                // it twice costs exactly what buffering it once would.
+                SetOp::SymmetricDifference => {
+                    self.out.push('[');
+                    self.class_operand(lhs, flags, fold)?;
+                    self.out.push_str("--");
+                    self.class_operand(rhs, flags, fold)?;
+                    self.out.push_str("][");
+                    self.class_operand(rhs, flags, fold)?;
+                    self.out.push_str("--");
+                    self.class_operand(lhs, flags, fold)?;
+                    self.out.push(']');
+                }
+            },
         }
+        Ok(())
     }
 
     /// An operand of a `v`-mode set operator, always bracketed so that a union
@@ -404,33 +489,30 @@ impl<'a> Emitter<'a> {
         kind: &ClassSetKind,
         flags: &Flags,
         fold: bool,
-    ) -> Result<String, Error> {
-        let body = self.class_kind_body(kind, flags, fold)?;
-        Ok(alloc::format!("[{}]", body))
+    ) -> Result<(), Error> {
+        self.out.push('[');
+        self.class_kind_body(kind, flags, fold)?;
+        self.out.push(']');
+        Ok(())
     }
 
-    fn class_item(&mut self, item: &ClassItem, flags: &Flags, fold: bool) -> Result<String, Error> {
-        Ok(match *item {
+    fn class_item(&mut self, item: &ClassItem, flags: &Flags, fold: bool) -> Result<(), Error> {
+        match *item {
             ClassItem::Literal(c) => {
                 if fold && is_cased_char(c) {
                     let mut chars = Vec::new();
                     fold_char(c, flags.unicode, &mut chars).map_err(|_| self.fold_error(c))?;
-                    let mut s = String::new();
                     for c in chars {
-                        push_char(&mut s, c, true);
+                        push_char(&mut self.out, c);
                     }
-                    s
                 } else {
-                    let mut s = String::new();
-                    push_char(&mut s, c, true);
-                    s
+                    push_char(&mut self.out, c);
                 }
             }
             ClassItem::Range(lo, hi) => {
-                let mut s = String::new();
-                push_char(&mut s, lo, true);
-                s.push('-');
-                push_char(&mut s, hi, true);
+                push_char(&mut self.out, lo);
+                self.out.push('-');
+                push_char(&mut self.out, hi);
                 if fold && range_is_cased(lo, hi) {
                     if !lo.is_ascii() || !hi.is_ascii() {
                         return Err(self.fold_error(lo));
@@ -438,83 +520,75 @@ impl<'a> Emitter<'a> {
                     for extra in fold_range_extras(lo, hi, flags.unicode) {
                         match extra {
                             FoldExtra::Range(a, b) => {
-                                push_char(&mut s, a, true);
-                                s.push('-');
-                                push_char(&mut s, b, true);
+                                push_char(&mut self.out, a);
+                                self.out.push('-');
+                                push_char(&mut self.out, b);
                             }
-                            FoldExtra::Char(c) => push_char(&mut s, c, true),
+                            FoldExtra::Char(c) => push_char(&mut self.out, c),
                         }
                     }
                 }
-                s
             }
             ClassItem::Perl { kind, negated } => self.perl_item(kind, negated, flags),
             ClassItem::Posix { kind, negated } => {
-                let mut body = String::new();
+                self.out.push('[');
+                if negated {
+                    self.out.push('^');
+                }
                 for &(lo, hi) in kind.ranges() {
-                    push_range(&mut body, lo, hi);
+                    push_range(&mut self.out, lo, hi);
                     if fold && range_is_cased(lo, hi) {
                         for extra in fold_range_extras(lo, hi, flags.unicode) {
                             match extra {
-                                FoldExtra::Range(a, b) => push_range(&mut body, a, b),
-                                FoldExtra::Char(c) => push_char(&mut body, c, true),
+                                FoldExtra::Range(a, b) => push_range(&mut self.out, a, b),
+                                FoldExtra::Char(c) => push_char(&mut self.out, c),
                             }
                         }
                     }
                 }
-                if negated {
-                    alloc::format!("[^{}]", body)
-                } else {
-                    alloc::format!("[{}]", body)
-                }
+                self.out.push(']');
             }
             ClassItem::Prop(ref p) => {
                 if fold {
                     // Folding an arbitrary property needs case-folding tables,
                     // which is exactly what this crate exists to avoid.
-                    return self.unsupported(
-                        p.span,
-                        "scoped case-insensitivity over a Unicode property class \
-                         is not supported",
-                    );
+                    return self.err(p.span, ErrorCode::FoldPropClass);
                 }
                 match self.resolve_prop(p)? {
-                    Resolved::Prop(body) => {
-                        alloc::format!("\\{}{{{}}}", if p.negated { 'P' } else { 'p' }, body)
-                    }
+                    Resolved::Prop { key, spelling } => self.push_prop(p.negated, key, spelling),
                     Resolved::Any => {
                         if p.negated {
-                            String::from("[]")
+                            self.out.push_str("[]");
                         } else {
-                            alloc::format!("[{}]", EVERY_CHAR)
+                            self.push_bracketed(false, EVERY_CHAR);
                         }
                     }
-                    Resolved::Ascii => {
-                        if p.negated {
-                            String::from("[^\\u{0}-\\u{7F}]")
-                        } else {
-                            String::from("[\\u{0}-\\u{7F}]")
-                        }
-                    }
-                    Resolved::Assigned => {
-                        if p.negated {
-                            alloc::format!("[{}]", UNASSIGNED)
-                        } else {
-                            alloc::format!("[^{}]", UNASSIGNED)
-                        }
-                    }
+                    Resolved::Ascii => self.push_bracketed(p.negated, ASCII_RANGE),
+                    // `\p{Assigned}` is everything *except* the unassigned
+                    // category, so the brackets negate the other way round.
+                    Resolved::Assigned => self.push_bracketed(!p.negated, UNASSIGNED),
                 }
             }
             ClassItem::Bracketed(ref set) => self.class_set(set, flags, fold)?,
-        })
+        }
+        Ok(())
     }
 
-    fn perl_item(&self, kind: PerlKind, negated: bool, flags: &Flags) -> String {
-        let (pos, neg): (String, String) = if flags.unicode {
+    fn push_bracketed(&mut self, negated: bool, body: &str) {
+        self.out.push('[');
+        if negated {
+            self.out.push('^');
+        }
+        self.out.push_str(body);
+        self.out.push(']');
+    }
+
+    fn perl_item(&mut self, kind: PerlKind, negated: bool, flags: &Flags) {
+        if flags.unicode {
             match kind {
-                PerlKind::Digit => (DIGIT.to_string(), NOT_DIGIT.to_string()),
-                PerlKind::Space => (SPACE.to_string(), NOT_SPACE.to_string()),
-                PerlKind::Word => (alloc::format!("[{}]", WORD), alloc::format!("[^{}]", WORD)),
+                PerlKind::Digit => self.out.push_str(if negated { NOT_DIGIT } else { DIGIT }),
+                PerlKind::Space => self.out.push_str(if negated { NOT_SPACE } else { SPACE }),
+                PerlKind::Word => self.push_bracketed(negated, WORD),
             }
         } else {
             let body = match kind {
@@ -522,31 +596,29 @@ impl<'a> Emitter<'a> {
                 PerlKind::Space => SPACE_ASCII,
                 PerlKind::Word => WORD_ASCII,
             };
-            (alloc::format!("[{}]", body), alloc::format!("[^{}]", body))
-        };
-        if negated {
-            neg
-        } else {
-            pos
+            self.push_bracketed(negated, body);
         }
     }
 
     fn resolve_prop(&self, p: &Prop) -> Result<Resolved, Error> {
         match unicode::resolve(p) {
             Ok(r) => Ok(r),
-            Err(ResolveError::NotFound) => self.err(p.span, "Unicode property not found"),
-            Err(ResolveError::Unsupported(msg)) => self.unsupported(p.span, msg),
+            Err(ResolveError::NotFound) => self.err(p.span, ErrorCode::PropNotFound),
+            Err(ResolveError::Unsupported(body)) => Err(Error::with_prop(
+                self.pattern,
+                p.span,
+                ErrorCode::PropNoJsEquivalent,
+                body,
+            )),
         }
     }
 
     fn fold_error(&self, c: char) -> Error {
-        Error::unsupported(
+        Error::with_detail(
             self.pattern,
             Span::default(),
-            alloc::format!(
-                "scoped case-insensitivity over non-ASCII text (U+{:04X}) is not supported",
-                c as u32
-            ),
+            ErrorCode::FoldNonAsciiChar,
+            c as u32,
         )
     }
 }
@@ -559,7 +631,7 @@ impl<'a> Emitter<'a> {
 /// class, `[a-]` is one inside -- so anything that is not an ASCII alphanumeric
 /// goes out as `\u{HEX}`, which is unambiguous everywhere. Non-ASCII is emitted
 /// raw: `v`-mode reserved syntax is entirely ASCII.
-fn push_char(out: &mut String, c: char, _in_class: bool) {
+fn push_char(out: &mut String, c: char) {
     if c.is_ascii_alphanumeric() || !c.is_ascii() {
         out.push(c);
     } else {
@@ -571,28 +643,11 @@ fn push_char(out: &mut String, c: char, _in_class: bool) {
 
 fn push_range(out: &mut String, lo: char, hi: char) {
     if lo == hi {
-        push_char(out, lo, true);
+        push_char(out, lo);
     } else {
-        push_char(out, lo, true);
+        push_char(out, lo);
         out.push('-');
-        push_char(out, hi, true);
-    }
-}
-
-fn push_hex(out: &mut String, mut v: u32) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut buf = [0u8; 8];
-    let mut n = 0;
-    loop {
-        buf[n] = HEX[(v & 0xF) as usize];
-        v >>= 4;
-        n += 1;
-        if v == 0 {
-            break;
-        }
-    }
-    for i in (0..n).rev() {
-        out.push(buf[i] as char);
+        push_char(out, hi);
     }
 }
 

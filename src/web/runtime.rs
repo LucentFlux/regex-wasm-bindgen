@@ -91,22 +91,25 @@ pub fn with_regexp<T>(
 
 pub fn compile(source: &str, flags: &str, pattern: &str) -> Result<CheckedRegExp, Error> {
     CheckedRegExp::new(source, flags).map_err(|err| {
-        Error::Syntax(alloc::format!(
-            "the JavaScript engine rejected the program compiled from `{}`.\n\
-             \n\
-             emitted source: /{}/{}\n\
-             engine error:   {}\n\
-             \n\
-             This backend requires an engine with RegExp `v` (unicodeSets) and \
+        // Assembled by hand: this is on the `Regex::new` path, so a `format!`
+        // here would pull `core::fmt` into every web binary (DESIGN.md 10, and
+        // `syntax::fmt`).
+        let mut msg = String::from("the JavaScript engine rejected the program compiled from `");
+        msg.push_str(pattern);
+        msg.push_str("`.\n\nemitted source: /");
+        msg.push_str(source);
+        msg.push('/');
+        msg.push_str(flags);
+        msg.push_str("\nengine error:   ");
+        msg.push_str(&bindings::describe_exception(&err));
+        msg.push_str(
+            "\n\nThis backend requires an engine with RegExp `v` (unicodeSets) and \
              `d` (hasIndices) support: Node 20+, Safari 17+, or evergreen \
              Chrome/Firefox. If your engine meets that baseline, this is a bug \
              in regex-wasm-bindgen -- please report it with the emitted source \
              above.",
-            pattern,
-            source,
-            flags,
-            bindings::describe_exception(&err),
-        ))
+        );
+        Error::Syntax(msg)
     })
 }
 
