@@ -45,7 +45,10 @@ enum Prim {
 
 struct Parser<'p> {
     pattern: &'p str,
-    chars: Vec<(usize, char)>,
+    /// Byte offset into `pattern`, always on a character boundary. A cursor
+    /// rather than a materialised `Vec<(usize, char)>`: the spans the AST wants
+    /// are byte offsets anyway, so the index was only ever a detour through an
+    /// O(pattern) allocation and the `char_indices` iterator monos.
     pos: usize,
     opts: Options,
     capture_index: u32,
@@ -57,7 +60,6 @@ impl<'p> Parser<'p> {
     fn new(pattern: &'p str, opts: &Options) -> Parser<'p> {
         Parser {
             pattern,
-            chars: pattern.char_indices().collect(),
             pos: 0,
             opts: opts.clone(),
             capture_index: 0,
@@ -68,33 +70,37 @@ impl<'p> Parser<'p> {
 
     // ---------------------------------------------------------------- cursor
 
+    /// Everything left to read. `get` rather than `[..]`: the cursor is always
+    /// in bounds and on a boundary, and the fallible form compiles without the
+    /// slice-index panic (and its message strings).
+    fn rest(&self) -> &'p str {
+        self.pattern.get(self.pos..).unwrap_or("")
+    }
+
     fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).map(|&(_, c)| c)
+        self.rest().chars().next()
     }
 
     fn peek_at(&self, n: usize) -> Option<char> {
-        self.chars.get(self.pos + n).map(|&(_, c)| c)
+        self.rest().chars().nth(n)
     }
 
     /// Byte offset of the cursor (end of pattern at EOF).
     fn offset(&self) -> usize {
-        self.chars
-            .get(self.pos)
-            .map(|&(o, _)| o)
-            .unwrap_or(self.pattern.len())
+        self.pos
     }
 
     fn bump(&mut self) -> Option<char> {
         let c = self.peek();
-        if c.is_some() {
-            self.pos += 1;
+        if let Some(c) = c {
+            self.pos += c.len_utf8();
         }
         c
     }
 
     fn eat(&mut self, want: char) -> bool {
         if self.peek() == Some(want) {
-            self.pos += 1;
+            self.pos += want.len_utf8();
             true
         } else {
             false
@@ -106,13 +112,11 @@ impl<'p> Parser<'p> {
     }
 
     fn span_here(&self) -> Span {
-        let start = self.offset();
-        let end = self
-            .chars
-            .get(self.pos)
-            .map(|&(o, c)| o + c.len_utf8())
-            .unwrap_or(self.pattern.len());
-        Span::new(start, end)
+        let end = match self.peek() {
+            Some(c) => self.pos + c.len_utf8(),
+            None => self.pattern.len(),
+        };
+        Span::new(self.pos, end)
     }
 
     /// `x` mode: whitespace and `#` comments are ignored, inside character
@@ -123,9 +127,9 @@ impl<'p> Parser<'p> {
         }
         while let Some(c) = self.peek() {
             if c.is_whitespace() {
-                self.pos += 1;
+                self.pos += c.len_utf8();
             } else if c == '#' {
-                self.pos += 1;
+                self.bump();
                 while let Some(c) = self.bump() {
                     if c == '\n' {
                         break;
@@ -477,9 +481,8 @@ impl<'p> Parser<'p> {
             let ast = self.parse_alternate(&mut inner)?;
             self.expect_group_close(start)?;
             return Ok(Some(Ast::Group(Group {
-                kind: GroupKind::Capture { index, name: None },
+                kind: GroupKind::Capture { index },
                 ast: Box::new(ast),
-                span: self.span_from(start),
             })));
         }
         self.bump(); // '?'
@@ -538,12 +541,8 @@ impl<'p> Parser<'p> {
         let ast = self.parse_alternate(&mut inner)?;
         self.expect_group_close(start)?;
         Ok(Some(Ast::Group(Group {
-            kind: GroupKind::Capture {
-                index,
-                name: self.capture_names[index as usize].clone(),
-            },
+            kind: GroupKind::Capture { index },
             ast: Box::new(ast),
-            span: self.span_from(start),
         })))
     }
 
@@ -615,7 +614,6 @@ impl<'p> Parser<'p> {
         Ok(Some(Ast::Group(Group {
             kind: GroupKind::NonCapturing,
             ast: Box::new(ast),
-            span: self.span_from(start),
         })))
     }
 
