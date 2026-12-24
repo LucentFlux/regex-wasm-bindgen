@@ -1,9 +1,3 @@
-//! The support matrix.
-//!
-//! This table is the single source of truth for `SUPPORT.md`: `tests/golden.rs`
-//! renders it and asserts the checked-in file matches, and the rejection rows
-//! are executed as tests. Docs and tests therefore cannot drift (DESIGN.md 5.5).
-
 #![allow(dead_code)]
 
 pub struct Row {
@@ -12,14 +6,11 @@ pub struct Row {
 }
 
 pub struct Rejection {
-    /// A pattern upstream accepts and the web backend does not.
     pub example: &'static str,
-    /// Substring the error message must contain.
     pub message: &'static str,
     pub reason: &'static str,
 }
 
-/// Constructs that translate, and what they become.
 pub const SUPPORTED: &[(&str, &[Row])] = &[
     (
         "Literals and escapes",
@@ -163,8 +154,6 @@ pub const SUPPORTED: &[(&str, &[Row])] = &[
     ),
 ];
 
-/// The complete list of constructs the web backend rejects. Everything else in
-/// the `regex 1.13` grammar translates.
 pub const REJECTIONS: &[Rejection] = &[
     Rejection {
         example: "(?i:é)x",

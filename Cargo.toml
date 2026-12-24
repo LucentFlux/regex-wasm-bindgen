@@ -19,13 +19,8 @@ exclude = ["/.github", "/ci", "/tests/js"]
 [features]
 default = ["js", "std", "perf", "unicode"]
 
-# Enables the web backend on wasm32-unknown-unknown. Without it, that target is a hard
-# compile_error! -- there is no native fallback there. See DESIGN.md 2.2.
 js = ["dep:wasm-bindgen", "dep:js-sys"]
 
-# Upstream passthrough features. `regex` is a target-specific dependency, so these
-# forward wherever it is active (every non-web target) and are inert on the web backend,
-# where Unicode is always fully on and there is no compiled program to size-limit.
 std = ["regex/std"]
 perf = ["regex/perf"]
 perf-backtrack = ["regex/perf-backtrack"]
@@ -51,9 +46,6 @@ use_std = ["regex/use_std"]
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 regex = { version = "~1.13", default-features = false }
 
-# The vendored upstream suite (tests/upstream.rs) runs through `regex`'s own
-# test-harness crate, on both backends. `anyhow` is only there to name the
-# result types its API is written in.
 [dev-dependencies]
 regex-test = "0.1.1"
 anyhow = "1"
@@ -65,8 +57,6 @@ js-sys = { version = "0.3.64", optional = true }
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dev-dependencies]
 wasm-bindgen-test = "0.3"
 
-# The differential fuzzer (DESIGN.md 9.4) parses its own CLI arguments
-# (`-- --seed-batch smoke`), so it opts out of libtest.
 [[test]]
 name = "differential"
 harness = false

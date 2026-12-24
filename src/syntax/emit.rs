@@ -1,31 +1,3 @@
-//! Tape -> `JsProgram`.
-//!
-//! Every construct whose Rust and JavaScript meanings differ is rewritten
-//! structurally rather than mapped onto the nearest JS flag: `.` becomes an
-//! explicit class, `(?m)^` becomes a lookbehind alternation, `\d`/`\s`/`\w`
-//! become the Unicode properties `regex` defines them as, and `\b` becomes a
-//! pair of lookarounds over the Unicode word class. The result is that the only
-//! JS flags we ever set are `v`, `d`, `g` and (conditionally) `i`
-//! (DESIGN.md 5.1).
-//!
-//! # Append-only, `format!`-free
-//!
-//! Emission only ever pushes onto one output `String`: `const` fragments,
-//! single characters, and the two numeric helpers in `syntax::fmt`. No helper
-//! returns a `String`, so no node allocates and -- the reason it is written this
-//! way -- nothing here reaches `core::fmt`, whose `Formatter` machinery is
-//! un-DCE-able once a single `format!` survives because it dispatches through
-//! the indirect call table.
-//!
-//! # A work stack, not recursion
-//!
-//! The walk is an explicit `Vec<Work>`: each node writes its own prefix
-//! immediately and pushes the rest -- children, separators, closing brackets --
-//! in reverse, so popping replays them in order. That is what lets a
-//! deeply nested pattern be emitted without a matching call depth, and it costs
-//! nothing in legibility, because a `Work` item is exactly the argument list the
-//! recursive version passed down.
-
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -37,18 +9,14 @@ use crate::syntax::options::Options;
 use crate::syntax::tape::*;
 use crate::syntax::unicode::{self, ResolveError, Resolved};
 
-/// A compiled JS program: everything needed to build a `RegExp` and interpret
-/// its results.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsProgram {
     pub source: String,
     pub flags: String,
     pub groups: GroupMap,
-    /// `Regex::static_captures_len` minus the implicit whole-match group.
     pub static_explicit_captures_len: Option<usize>,
 }
 
-/// `regex`'s definition of `\w`, spelled for a `v`-mode engine.
 const WORD: &str = concat!(
     "\\p{Alphabetic}",
     "\\p{General_Category=Mark}",
@@ -95,31 +63,20 @@ pub fn emit(
     })
 }
 
-/// Where a subexpression sits, which decides whether it needs `(?:...)`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Prec {
     Top,
-    /// Directly under a quantifier: must be a single atom.
     Atom,
-    /// Inside a concatenation: alternations must be grouped.
     Concat,
 }
 
-/// One deferred step of the walk.
 #[derive(Clone, Copy)]
 enum Work {
-    /// A top-level expression node, at the given precedence.
     Node(u32, Prec),
-    /// A class node: a bracketed class, or one atom of one.
     Item(u32),
-    /// The *contents* of a `Union` or `BinOp`, with no surrounding brackets.
     Body(u32),
-    /// The same, always bracketed: an operand of a `v`-mode set operator,
-    /// so that a union of several atoms cannot bind wrongly.
     Operand(u32),
-    /// The trailing `*`/`+`/`{m,n}` of a repetition, plus its closing `)`.
     Quant(u32, bool),
-    /// A fixed fragment.
     Text(&'static str),
 }
 
@@ -137,7 +94,6 @@ impl<'a> Emitter<'a> {
         Err(Error::new(self.pattern, span, code))
     }
 
-    /// True when this node has to be folded by hand rather than by the flag.
     fn folds_here(&self, flags: NodeFlags) -> bool {
         self.case_mode == CaseMode::PerNode && flags.case_insensitive()
     }
@@ -174,12 +130,9 @@ impl<'a> Emitter<'a> {
             NodeKind::Literal => self.literal(&node)?,
             NodeKind::Dot => self.dot(&node)?,
             NodeKind::Class => self.class_node(i, &node, stack)?,
-            // `^*` is legal in Rust and "Nothing to repeat" in JS, so an
-            // assertion under a quantifier always gets a group to hang off.
+            // `^*`/`\b*` are legal in Rust but invalid to quantify directly in JS, so wrap under `Prec::Atom`.
             NodeKind::Assertion => self.assertion(&node, prec)?,
-            // Named groups are emitted unnamed on purpose: JS identifier rules
-            // are narrower than Rust's, and the name -> index map lives
-            // Rust-side anyway (DESIGN.md 7.3).
+            // Named groups are emitted unnamed because JS identifier rules are narrower than Rust's.
             NodeKind::Capture | NodeKind::NonCapturing => {
                 self.out.push_str(if node.kind == NodeKind::Capture {
                     "("
@@ -191,19 +144,14 @@ impl<'a> Emitter<'a> {
             }
             NodeKind::ZeroOrOne | NodeKind::ZeroOrMore | NodeKind::OneOrMore | NodeKind::Range => {
                 let body = tape.only_child(i);
-                // A greedy `E?` whose body can never fail is just `E`: the
-                // zero-iteration branch is only ever reached after `E`'s own
-                // empty path has already failed the continuation at the same
-                // position, so it can never succeed where `E` did not. Emitting
-                // it as `E` keeps JavaScript from discarding the iteration's
-                // captures (DESIGN.md 5.3, and `analyze::check_repeat`).
+                // Emit infallible greedy `E?` as bare `E` so JS doesn't drop captures on an empty iteration.
                 let (min, max) = node.bounds();
                 if min == 0 && max == Some(1) && node.has(GREEDY) && self.props.has(body, SUCCEEDS)
                 {
                     stack.push(Work::Node(body, prec));
                     return Ok(());
                 }
-                // `x{0}{0}` is legal in Rust and "Nothing to repeat" in JS.
+                // Stacked quantifiers like `x{0}{0}` are "Nothing to repeat" in JS without `(?:...)`.
                 let grouped = prec == Prec::Atom;
                 if grouped {
                     self.out.push_str("(?:");
@@ -227,8 +175,6 @@ impl<'a> Emitter<'a> {
                     self.out.push_str("(?:");
                     stack.push(Work::Text(")"));
                 }
-                // Right to left, so the `|` goes on before every branch but the
-                // leftmost -- which is the last one this loop reaches.
                 let mut left = node.a;
                 for c in tape.children_rev(i) {
                     left -= 1;
@@ -238,8 +184,6 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
-            // A class node reached as an expression is handled above; the rest
-            // of the class kinds only ever arrive as `Work::Item`.
             _ => {}
         }
         Ok(())
@@ -273,8 +217,6 @@ impl<'a> Emitter<'a> {
             self.out.push(')');
         }
     }
-
-    // -------------------------------------------------------------- literals
 
     fn literal(&mut self, node: &Node) -> Result<(), Error> {
         let ch = node.ch();
@@ -313,16 +255,9 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    // ------------------------------------------------------------ assertions
-
-    /// Everything below is wrapped under `Prec::Atom` so that `\b*` -- legal in
-    /// Rust, and a syntax error in JS if a lookaround is quantified directly --
-    /// still emits something quantifiable.
     fn assertion(&mut self, node: &Node, prec: Prec) -> Result<(), Error> {
         let kind = node.assertion();
         let flags = node.flags;
-        // Validated before the first byte goes out, so a rejected pattern never
-        // depends on how far emission happened to get.
         if kind.is_line() && flags.multi_line() && !flags.crlf() {
             self.check_line_terminator(node.span)?;
         }
@@ -337,8 +272,7 @@ impl<'a> Emitter<'a> {
                 if !flags.multi_line() {
                     self.out.push('^');
                 } else if flags.crlf() {
-                    // A line starts after \n, or after a \r that is not part of
-                    // a \r\n pair.
+                    // `\r` only starts a line when not followed by `\n`.
                     self.out.push_str("(?:^|(?<=\\u{A})|(?<=\\u{D})(?!\\u{A}))");
                 } else {
                     self.out.push_str("(?:^|(?<=");
@@ -417,8 +351,6 @@ impl<'a> Emitter<'a> {
         self.out.push(']');
     }
 
-    /// The `.`/`(?m)^` rewrites splice the line terminator into the emitted
-    /// program literally, so a non-ASCII one has no spelling here.
     fn check_line_terminator(&self, span: Span) -> Result<(), Error> {
         if !self.opts.line_terminator.is_ascii() {
             return self.err(span, ErrorCode::LineTerminatorNotAscii);
@@ -426,11 +358,7 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    // --------------------------------------------------------------- classes
-
     fn class_node(&mut self, i: u32, node: &Node, stack: &mut Vec<Work>) -> Result<(), Error> {
-        // A single non-negated `\p{...}`-style item needs no brackets, which
-        // keeps the common `\d` / `\w` cases readable in golden tests.
         if !node.has(NEGATED) && !self.folds_here(node.flags) {
             let body = self.tape.only_child(i);
             let body_node = self.tape.get(body);
@@ -445,9 +373,6 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    /// Writes the bracket-free spelling of an item when it has one, reporting
-    /// whether it did. Nothing is written when it did not, so the caller can
-    /// fall back to the bracketed form.
     fn atomic_item(&mut self, i: u32) -> Result<bool, Error> {
         let node = *self.tape.get(i);
         match node.kind {
@@ -483,7 +408,6 @@ impl<'a> Emitter<'a> {
         self.out.push('}');
     }
 
-    /// The *contents* of a `Union` or a `BinOp`, no surrounding brackets.
     fn body(&mut self, i: u32, stack: &mut Vec<Work>) {
         let tape = self.tape;
         let node = *tape.get(i);
@@ -505,9 +429,7 @@ impl<'a> Emitter<'a> {
                 stack.push(Work::Text(op));
                 stack.push(Work::Operand(lhs));
             }
-            // `v` mode has no `~~`; (A--B) | (B--A) is the same set. Each
-            // operand appears twice in the output either way, so emitting it
-            // twice costs exactly what buffering it once would.
+            // JS `v` mode has no `~~`; rewrite as `(A--B)|(B--A)`.
             SetOp::SymmetricDifference => {
                 self.out.push('[');
                 stack.push(Work::Text("]"));
@@ -594,8 +516,6 @@ impl<'a> Emitter<'a> {
             }
             NodeKind::Prop => {
                 if fold {
-                    // Folding an arbitrary property needs case-folding tables,
-                    // which is exactly what this crate exists to avoid.
                     return self.err(node.span, ErrorCode::FoldPropClass);
                 }
                 let negated = node.has(NEGATED);
@@ -609,8 +529,6 @@ impl<'a> Emitter<'a> {
                         }
                     }
                     Resolved::Ascii => self.push_bracketed(negated, ASCII_RANGE),
-                    // `\p{Assigned}` is everything *except* the unassigned
-                    // category, so the brackets negate the other way round.
                     Resolved::Assigned => self.push_bracketed(!negated, UNASSIGNED),
                 }
             }
@@ -669,14 +587,8 @@ impl<'a> Emitter<'a> {
     }
 }
 
-// ------------------------------------------------------------------ escaping
-
-/// Emits one character.
-///
-/// `v` mode is strict about identity escapes -- `\-` is a syntax error outside a
-/// class, `[a-]` is one inside -- so anything that is not an ASCII alphanumeric
-/// goes out as `\u{HEX}`, which is unambiguous everywhere. Non-ASCII is emitted
-/// raw: `v`-mode reserved syntax is entirely ASCII.
+// JS `v` mode rejects identity escapes like `\-` outside classes and `[a-]` inside,
+// so non-alphanumeric ASCII emits as `\u{HEX}`.
 fn push_char(out: &mut String, c: char) {
     if c.is_ascii_alphanumeric() || !c.is_ascii() {
         out.push(c);
@@ -697,30 +609,15 @@ fn push_range(out: &mut String, lo: char, hi: char) {
     }
 }
 
-// --------------------------------------------------------------- case folding
-
-/// Marker for "this needs case-folding tables we deliberately do not ship".
 pub struct NeedsFoldTable;
 
-/// The most characters a fold closure we can compute ever has: the character
-/// itself, its ASCII case partner, and at most one Unicode extra.
 const MAX_FOLD: usize = 3;
 
-/// The simple-fold closure of `c`, written into `out` and reported by length.
-///
-/// ASCII folding is closed over ASCII, so `(?i-u)` content is always exact. In
-/// Unicode mode only ASCII input is answerable: `k`/`s` additionally fold with
-/// U+212A KELVIN SIGN and U+017F LATIN SMALL LETTER LONG S, and every other
-/// ASCII letter folds only with its own case (DESIGN.md 5.4).
-///
-/// A fixed buffer rather than a `Vec`: the closure has a known bound, and this
-/// is otherwise the only `Vec<char>` in the crate.
 fn fold_char(c: char, unicode: bool, out: &mut [char; MAX_FOLD]) -> Result<usize, NeedsFoldTable> {
     if !c.is_ascii() {
         if unicode {
             return Err(NeedsFoldTable);
         }
-        // ASCII-only folding leaves non-ASCII alone.
         out[0] = c;
         return Ok(1);
     }
@@ -763,7 +660,6 @@ enum FoldExtra {
     Char(char),
 }
 
-/// A cased ASCII range gains at most two ranges and two characters.
 struct Extras {
     items: [FoldExtra; 4],
     len: usize,
@@ -787,7 +683,6 @@ impl Extras {
     }
 }
 
-/// The extra members a cased ASCII range gains under folding.
 fn fold_range_extras(lo: char, hi: char, unicode: bool, out: &mut Extras) {
     let intersect = |a: char, b: char| -> Option<(char, char)> {
         let s = if lo > a { lo } else { a };

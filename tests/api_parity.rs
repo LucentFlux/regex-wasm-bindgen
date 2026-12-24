@@ -1,10 +1,3 @@
-//! API-parity test (DESIGN.md 11, M5).
-//!
-//! Exercises every public item this crate promises, and compiles on *both*
-//! backends: on the host it type-checks against the real `regex` re-export, on
-//! `wasm32-unknown-unknown` against the hand-written web backend. A signature
-//! that drifts on one side stops compiling.
-
 use std::borrow::Cow;
 
 use regex_wasm_bindgen::{
@@ -32,19 +25,16 @@ fn trait_impls() {
     assert_debug::<CaptureLocations>();
     assert_debug::<SetMatches>();
 
-    // `Display`, `FromStr` and `std::error::Error`.
     let re: Regex = "a+".parse().unwrap();
     assert_eq!(format!("{}", re), "a+");
     let re: Regex = Regex::try_from("a+").unwrap();
     assert_eq!(re.as_str(), "a+");
     let re: Regex = String::from("a+").try_into().unwrap();
     assert_eq!(re.as_str(), "a+");
-    // Built at runtime so the `invalid_regex` lint does not flag a pattern
-    // that is deliberately malformed.
+    // Avoid the `invalid_regex` lint on an intentionally malformed pattern.
     let bad = String::from("(");
     let err: Error = Regex::new(&bad).unwrap_err();
-    // Upstream only implements `std::error::Error` when its `std` feature is on,
-    // and this crate forwards that feature, so the bound is gated the same way.
+    // Upstream only implements `std::error::Error` with the `std` feature.
     #[cfg(feature = "std")]
     {
         let _: &dyn std::error::Error = &err;
@@ -80,9 +70,6 @@ fn regex_surface() {
     let _: std::ops::Range<usize> = m.into();
 
     assert!(re.find_at(haystack, 9).is_some());
-    // `shortest_match` is the one knowingly inexact method: upstream may report
-    // an earlier end offset than the leftmost-first match, so only its
-    // presence is comparable across backends (SUPPORT.md).
     assert!(re.shortest_match(haystack).is_some());
     assert!(re.shortest_match_at(haystack, 9).is_some());
     assert_eq!(re.shortest_match("nothing here"), None);
@@ -134,7 +121,6 @@ fn split_and_replace() {
     assert_eq!(re.replace_all("a1 b2", "$2$1"), "1a 2b");
     assert_eq!(re.replacen("a1 b2", 1, "$2$1"), "1a b2");
 
-    // Every `Replacer` impl.
     assert_eq!(re.replace_all("a1", NoExpand("$2")), "$2");
     assert_eq!(re.replace_all("a1", "x"), "x");
     assert_eq!(re.replace_all("a1", String::from("x")), "x");
@@ -150,7 +136,6 @@ fn split_and_replace() {
     let by_ref: ReplacerRef<'_, _> = rep.by_ref();
     assert_eq!(re.replace_all("a1", by_ref), "A");
 
-    // Borrowed when nothing matches.
     let out: Cow<'_, str> = re.replace_all("nothing", "x");
     assert!(matches!(out, Cow::Borrowed(_)));
 }
@@ -226,8 +211,7 @@ fn free_functions() {
     assert_eq!(escape("a.b"), r"a\.b");
 }
 
-// Attributes are matched as `tt`s: `wasm_bindgen_test` looks for `should_panic`
-// by name, and cannot see into an opaque `meta` fragment.
+// Attributes are `tt`s because `wasm_bindgen_test` can't see `should_panic` inside a `meta` fragment.
 macro_rules! parity_tests {
     ($($(#[$($attr:tt)*])* fn $name:ident() $body:block)*) => {$(
         #[cfg_attr(not(target_arch = "wasm32"), test)]
@@ -237,7 +221,6 @@ macro_rules! parity_tests {
     )*};
 }
 
-/// `regex!`, called from one place so repeated calls share one static.
 fn digits() -> &'static Regex {
     regex!(r"\d+")
 }
@@ -251,14 +234,11 @@ parity_tests! {
         assert_eq!(number.find("12 ab").unwrap().range(), 0..2);
         assert!(regex_wasm_bindgen::regex!("(?i)A").is_match("a"));
 
-        // The pattern is compiled once and then shared.
         assert!(std::ptr::eq(digits(), digits()));
         assert_eq!(digits().as_str(), r"\d+");
     }
 
-    // Upstream documents this panic as happening on the first *search*, but its
-    // macro hands out a `&Regex`, so the pattern has to compile when the
-    // expression is evaluated. What it does is what is pinned here.
+    // Upstream documents this panic on first *search*, but it actually happens on evaluation.
     #[should_panic(expected = "invalid regex pattern")]
     #[allow(clippy::invalid_regex)]
     fn regex_macro_invalid_pattern_panics_when_evaluated() {
@@ -301,12 +281,10 @@ parity_tests! {
         assert_eq!(m.range(), 2..4);
         assert_eq!((locs.pos(1), locs.pos(2)), (Some((2, 3)), Some((3, 4))));
         assert_eq!(locs.pos(3), None);
-        // A failed search clears the slots.
         assert!(re.read_captures_at(&mut locs, "a ab", 4).is_none());
         assert_eq!((locs.pos(0), locs.pos(1)), (None, None));
 
         let set = RegexSet::new(["a", "b", "c"]).unwrap();
-        // Entries are only ever set, never cleared.
         let mut seen = [false, false, true];
         assert!(set.matches_read_at(&mut seen, "ab", 1));
         assert_eq!(seen, [false, true, true]);
@@ -320,7 +298,6 @@ parity_tests! {
         let set = RegexSet::new([r"^a", r"\bb", r"b", r"$"]).unwrap();
         let which = |start| set.matches_at("ab", start).into_iter().collect::<Vec<_>>();
         assert_eq!(which(0), [0, 2, 3]);
-        // `^` and `\b` still see the text before the start.
         assert_eq!(which(1), [2, 3]);
         assert_eq!(which(2), [3]);
 
@@ -334,14 +311,12 @@ parity_tests! {
         assert!(some.matched_any() && !some.matched_all());
         let none = set.matches_at("ab", 2);
         assert!(!none.matched_any() && !none.matched_all());
-        // Vacuously true.
         let empty = RegexSet::empty().matches("ab");
         assert!(!empty.matched_any() && empty.matched_all());
     }
 
     fn set_iterators_from_both_ends() {
         fn check(mut it: impl DoubleEndedIterator<Item = usize>) {
-            // The hint counts patterns not yet looked at, not matches.
             assert_eq!(it.size_hint(), (6, Some(6)));
             assert_eq!(it.next(), Some(1));
             assert_eq!(it.size_hint(), (4, Some(4)));
@@ -372,8 +347,6 @@ parity_tests! {
         assert!(set.is_match_at("éb", 1));
         assert_eq!(set.matches_at("éb", 1).iter().collect::<Vec<_>>(), [0]);
 
-        // Every offset behaves as the first boundary at or after it, whatever
-        // the pattern: consuming, empty, or looking around.
         let patterns = [
             "", "b", ".", "é", "😀", r"\b", r"\B", "^", "$", r"\w*", r"(\w)|(.)", "[^a]",
         ];
@@ -404,7 +377,6 @@ parity_tests! {
     }
 
     fn start_one_past_the_end_finds_nothing() {
-        // Where a caller lands after stepping over an empty match at the end.
         let re = Regex::new("").unwrap();
         let set = RegexSet::new(["", "$"]).unwrap();
         for haystack in ["", "é"] {
@@ -436,8 +408,6 @@ parity_tests! {
     }
 }
 
-/// `regex::bytes` is native-only, but its additions still have to be reachable
-/// through this crate there.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn bytes_surface() {
@@ -447,9 +417,7 @@ fn bytes_surface() {
     assert_eq!(caps.get_match().range(), 0..2);
 }
 
-/// Items the web backend must *not* have, because upstream does not: code using
-/// one would compile for the web and break natively. This is a compile-time
-/// check, and each half stops compiling if the item it is about appears.
+// Compile-time check that the web backend lacks items upstream lacks.
 fn _absent_items(caps: &Captures<'_>, locs: &CaptureLocations, set: &SetMatches) {
     // An inherent `is_empty` would win over this one and return a `bool`.
     struct NoSuchMethod;
@@ -463,8 +431,7 @@ fn _absent_items(caps: &Captures<'_>, locs: &CaptureLocations, set: &SetMatches)
     impl Fallback for SetMatches {}
     let _: [NoSuchMethod; 3] = [caps.is_empty(), locs.is_empty(), set.is_empty()];
 
-    // If the type were `Clone`, both impls would apply and `_` would be
-    // ambiguous.
+    // If the type were `Clone`, both impls would apply and `_` would be ambiguous.
     struct IsClone;
     trait NotClone<Marker> {
         fn check() {}
@@ -474,7 +441,6 @@ fn _absent_items(caps: &Captures<'_>, locs: &CaptureLocations, set: &SetMatches)
     <SetMatchesIntoIter as NotClone<_>>::check();
 }
 
-/// `Replacer` must be usable as a bound, not just through the blanket impls.
 fn _replacer_bound<R: Replacer>(re: &Regex, haystack: &str, rep: R) -> String {
     re.replace_all(haystack, rep).into_owned()
 }

@@ -1,10 +1,3 @@
-//! The web backend: the public `regex` API, implemented over the host engine.
-//!
-//! Only this module touches `wasm-bindgen`/`js-sys`. Everything it needs that is
-//! pure Rust -- the transpiler, offset mapping, replacement interpolation --
-//! lives outside it so the host test layers can exercise the real code
-//! (DESIGN.md 4).
-
 #[macro_use]
 mod macros;
 

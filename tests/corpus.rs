@@ -1,16 +1,3 @@
-//! The conformance corpus, run against whatever backend this target has
-//! (DESIGN.md 9.2 and 9.3).
-//!
-//! One file, two legs, and that is the whole point:
-//!
-//! * on the host, `regex_wasm_bindgen` *is* `regex`, so this run machine-checks
-//!   the corpus itself -- no expectation below can drift from upstream reality;
-//! * on `wasm32-unknown-unknown` under Node, the same expectations run against
-//!   the web backend.
-//!
-//! Passing both means `us-on-web == upstream-on-native` for every entry, byte
-//! offsets included.
-
 #[path = "support/corpus.rs"]
 mod corpus;
 
@@ -73,7 +60,6 @@ fn run(case: &corpus::Case) -> Result<(), String> {
         return Err(format!("matches: want {:?}, got {:?}", want, got));
     }
 
-    // `is_match` must agree with whether `find_iter` produced anything.
     if re.is_match(haystack) == want.is_empty() {
         return Err(format!(
             "is_match: want {}, got {}",
@@ -82,8 +68,6 @@ fn run(case: &corpus::Case) -> Result<(), String> {
         ));
     }
 
-    // Starting a search at each match's own offset must find that same match:
-    // this is the `*_at` context-sensitivity contract.
     for &(s, e) in &want {
         match re.find_at(haystack, s) {
             Some(m) if (m.start(), m.end()) == (s, e) => {}
@@ -138,8 +122,6 @@ fn run(case: &corpus::Case) -> Result<(), String> {
         if want != got {
             return Err(format!("splitn({}): want {:?}, got {:?}", limit, want, got));
         }
-        // `SplitN` is documented `FusedIterator`; a limit above the piece count
-        // used to re-emit the tail forever.
         let mut it = re.splitn(haystack, limit);
         let drained = it.by_ref().count();
         assert_eq!(drained, got.len());
@@ -176,7 +158,6 @@ fn run(case: &corpus::Case) -> Result<(), String> {
     Ok(())
 }
 
-/// `CaptureLocations` and `captures_read` must agree with `captures`.
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn capture_locations_agree() {
@@ -198,9 +179,6 @@ fn capture_locations_agree() {
     );
 }
 
-/// A failed search must clear the capture slots rather than leave the previous
-/// match's offsets readable -- a silent wrong answer is exactly the failure mode
-/// this crate otherwise avoids.
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn captures_read_clears_on_miss() {
@@ -215,8 +193,6 @@ fn captures_read_clears_on_miss() {
         assert_eq!(locs.get(i), None, "slot {} survived a failed search", i);
     }
 
-    // Same for the `*_at` form, whose failure path is reached by starting past
-    // the only match.
     assert!(re.captures_read(&mut locs, "ab").is_some());
     assert!(re.captures_read_at(&mut locs, "ab", 2).is_none());
     for i in 0..locs.len() {
@@ -224,8 +200,6 @@ fn captures_read_clears_on_miss() {
     }
 }
 
-/// `static_captures_len` follows upstream's structural rule, including the
-/// alternation and zero-repetition cases.
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn static_captures_len_matches_upstream() {
@@ -242,8 +216,6 @@ fn static_captures_len_matches_upstream() {
     }
 }
 
-/// A `Regex` must be usable from a `static`, which is what makes the whole
-/// `Send + Sync` design load-bearing.
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn regex_is_send_and_sync() {
@@ -253,12 +225,9 @@ fn regex_is_send_and_sync() {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| Regex::new(r"\d+").unwrap());
     assert_eq!(re.find("abc 123").map(|m| m.as_str()), Some("123"));
-    // A clone shares the compiled handle rather than recompiling.
     assert_eq!(re.clone().find("42").map(|m| m.as_str()), Some("42"));
 }
 
-/// Escaping is observable output, and native re-exports upstream's `escape`
-/// while the web backend uses our own, so the two must agree exactly.
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn escape_round_trips() {

@@ -1,24 +1,3 @@
-//! Differential fuzzing against the real `regex` crate (DESIGN.md 9.4).
-//!
-//! The core correctness claim of this crate is that leftmost-first semantics
-//! survive translation into a backtracking JS engine. This is the layer that
-//! attacks it: generate patterns from the supported grammar, run them through
-//! upstream `regex` on the host for the expected answer, and run the *emitted
-//! JS program* through Node for the actual one.
-//!
-//! Deliberately no wasm in the loop -- a failing case prints the pattern, the
-//! haystack, the emitted JS, both result sets and a reproducing seed.
-//!
-//! The cost of that is real: this file re-derives `split`/`replace_all` from raw
-//! spans, and `diff-runner.mjs` re-implements the iteration loop, so neither
-//! exercises `web/regex.rs`. The check that does is the corpus *web* leg
-//! (`tests/corpus.rs` on `wasm32-unknown-unknown`), which drives the real
-//! `Regex` API through the real runtime -- that is where a bug shared by this
-//! harness and the runtime gets caught, and where `SplitN`'s duplicate-tail bug
-//! was caught.
-//!
-//! Runs with `harness = false` so it can take `--seed-batch`/`--cases`/`--seed`.
-
 #[path = "support/mod.rs"]
 mod support;
 
@@ -48,7 +27,6 @@ fn main() {
             },
             "--cases" => cases = args.next().expect("--cases N").parse().expect("number"),
             "--seed" => seed = args.next().expect("--seed N").parse().expect("number"),
-            // libtest-style flags CI might pass through.
             "--nocapture" | "--quiet" | "-q" => {}
             other => panic!("unknown argument {:?}", other),
         }
@@ -63,16 +41,12 @@ fn main() {
 #[derive(Default)]
 struct Report {
     compared: usize,
-    /// Patterns upstream accepts that the web backend deliberately rejects
-    /// (SUPPORT.md). Expected, but worth watching: the histogram is the metric
-    /// that says whether a rejection rule is pulling its weight.
     rejected: Vec<(String, usize)>,
     failures: Vec<String>,
 }
 
 impl Report {
     fn reject(&mut self, reason: &str) {
-        // Collapse to the leading clause; the rest is pattern-specific.
         let key: String = reason
             .split(" (at bytes")
             .next()
@@ -115,8 +89,6 @@ impl Report {
     }
 }
 
-/// Patterns and haystacks aimed at everything DESIGN.md calls out as subtle.
-/// These run on every invocation, seed or no seed.
 fn run_fixed_corpus(report: &mut Report) {
     let patterns: &[&str] = &[
         "",
@@ -128,13 +100,11 @@ fn run_fixed_corpus(report: &mut Report) {
         "(a)|(b)",
         "a|",
         "|a",
-        // empty-match iteration
         "(?:)",
         "b*",
         "\\b",
         "\\B",
         "(?:a|)",
-        // anchors
         "^",
         "$",
         "^a$",
@@ -145,12 +115,10 @@ fn run_fixed_corpus(report: &mut Report) {
         "(?mR)$",
         "\\A",
         "\\z",
-        // dot
         ".",
         "(?s).",
         "(?R).",
         "a.b",
-        // word boundaries near non-ASCII
         "\\ba",
         "a\\b",
         "\\b{start}",
@@ -161,7 +129,6 @@ fn run_fixed_corpus(report: &mut Report) {
         "a\\>",
         "(?-u)\\b",
         "(?-u)\\w+",
-        // classes and set algebra
         "[a-z]",
         "[^a-z]",
         "[[:alpha:]]",
@@ -176,7 +143,6 @@ fn run_fixed_corpus(report: &mut Report) {
         "[a-]",
         "[\\d\\s]",
         "[^\\W]",
-        // perl classes
         "\\d",
         "\\D",
         "\\s",
@@ -186,7 +152,6 @@ fn run_fixed_corpus(report: &mut Report) {
         "(?-u)\\d",
         "(?-u)\\s",
         "(?-u)\\w",
-        // unicode properties
         "\\p{L}",
         "\\P{L}",
         "\\pL",
@@ -201,7 +166,6 @@ fn run_fixed_corpus(report: &mut Report) {
         "\\p{Alphabetic}",
         "\\p{Lu}",
         "\\p{General_Category=Lu}",
-        // case folding
         "(?i)k",
         "(?i)s",
         "(?i)K",
@@ -218,7 +182,6 @@ fn run_fixed_corpus(report: &mut Report) {
         "(?i-u)[[:lower:]]",
         "(?i)\u{3c3}",
         "(?i)\u{3a3}",
-        // groups and flags
         "(?<name>a)",
         "(?P<name>a)",
         "(?:a)",
@@ -227,7 +190,6 @@ fn run_fixed_corpus(report: &mut Report) {
         "(?U)a+?",
         "(?x) a  b # comment\n c",
         "(?x)[a b]",
-        // repetition edge cases
         "a{0}",
         "a{0,}",
         "a{1,1}",
@@ -235,14 +197,12 @@ fn run_fixed_corpus(report: &mut Report) {
         "(a)*",
         "(a)?",
         "(a){2}",
-        // astral and multibyte
         "\u{1F600}",
         "[\u{1F600}-\u{1F602}]",
         "\u{e9}",
         "[\u{e9}]",
         "\\x{1F600}",
         "\\u{263A}",
-        // nested
         "((a)(b(c)))",
         "(a|b)+",
         "(?:a|b)*c",
@@ -280,7 +240,6 @@ fn run_fixed_corpus(report: &mut Report) {
             cases.push((p.to_string(), opts.clone(), h.to_string()));
         }
     }
-    // Builder-driven configurations that inline flags cannot express.
     for (p, h) in [("(?m)^b", "axb"), (".", "axb"), ("^b$", "axb")] {
         let o = Options {
             line_terminator: b'x',
@@ -320,8 +279,7 @@ type Case = (String, Options, String);
 
 fn compare_all(cases: &[Case], report: &mut Report) {
     let mut js_cases = Vec::new();
-    // The third element is the number of capture slots we claim; the shim
-    // reports every JS group, and a `{0}` group is one upstream deletes.
+    // Slice JS captures to `groups` below because JS still reports slots for `{0}` groups upstream deletes.
     let mut live: Vec<(&Case, Regex, usize)> = Vec::new();
 
     for case in cases {
@@ -435,8 +393,6 @@ fn compare_one(case: &Case, re: &Regex, outcome: &JsOutcome, groups: usize) -> O
         ));
     }
 
-    // `split` and `replace_all` are Rust-side derivations on top of the match
-    // data, so comparing them exercises our own logic too.
     let want_split: Vec<&str> = re.split(haystack).collect();
     let got_split = split_from(haystack, matches);
     if want_split != got_split {
