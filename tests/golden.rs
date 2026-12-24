@@ -1,12 +1,3 @@
-//! Transpiler golden tests (DESIGN.md 9.1), rejection tests, and the
-//! `SUPPORT.md` freshness check.
-//!
-//! Pure `syntax/`: pattern in, exact emitted `(source, flags, group map)` out.
-//! This is the fast inner loop -- no wasm toolchain, no Node -- and the golden
-//! file makes every translation change a visible diff in review.
-//!
-//! Regenerate with `UPDATE_GOLDEN=1 cargo test --test golden`.
-
 #[path = "support/matrix.rs"]
 mod matrix;
 
@@ -14,7 +5,6 @@ use std::fmt::Write as _;
 
 use regex_wasm_bindgen::__internal::{transpile, Flags, Options, UNSUPPORTED_PREFIX};
 
-/// `(pattern, options)` pairs whose translation is pinned.
 fn cases() -> Vec<(&'static str, Options)> {
     let d = Options::default;
     let with = |f: fn(&mut Options)| {
@@ -23,7 +13,6 @@ fn cases() -> Vec<(&'static str, Options)> {
         o
     };
     vec![
-        // literals and escaping
         ("abc", d()),
         ("a.b", d()),
         (r"\.\*\+\?\(\)\[\]\{\}\|\^\$\\", d()),
@@ -31,7 +20,6 @@ fn cases() -> Vec<(&'static str, Options)> {
         (r"\x41\x{1F600}\u{263A}", d()),
         ("é☃😀", d()),
         (r"\101", with(|o| o.octal = true)),
-        // classes
         ("[a-z]", d()),
         ("[^a-z]", d()),
         ("[]a]", d()),
@@ -45,7 +33,6 @@ fn cases() -> Vec<(&'static str, Options)> {
         ("[a-z--[aeiou]]", d()),
         ("[a-c~~b-d]", d()),
         ("[[a][b]]", d()),
-        // properties
         (r"\p{L}", d()),
         (r"\P{L}", d()),
         (r"\pL", d()),
@@ -59,7 +46,6 @@ fn cases() -> Vec<(&'static str, Options)> {
         (r"\P{Assigned}", d()),
         (r"\p{digit}", d()),
         (r"\p{space}", d()),
-        // anchors and boundaries
         ("^a$", d()),
         (r"\Aa\z", d()),
         ("(?m)^a$", d()),
@@ -70,12 +56,10 @@ fn cases() -> Vec<(&'static str, Options)> {
         (r"\b{start-half}\b{end-half}", d()),
         (r"\<a\>", d()),
         (r"(?-u)\b", d()),
-        // dot
         (".", d()),
         ("(?s).", d()),
         ("(?R).", d()),
         (".", with(|o| o.line_terminator = b';')),
-        // groups and repetition
         ("(a)(?:b)(?<n>c)", d()),
         ("(a)|(b)", d()),
         ("a{2,3}", d()),
@@ -86,7 +70,6 @@ fn cases() -> Vec<(&'static str, Options)> {
         (r"\b*", d()),
         ("a{0}", d()),
         ("(a){0}(b)", d()),
-        // case folding
         ("(?i)abc", d()),
         ("(?i)é", d()),
         ("(?i:abc)def", d()),
@@ -105,7 +88,6 @@ fn cases() -> Vec<(&'static str, Options)> {
                 }
             }),
         ),
-        // whitespace mode
         ("(?x) a b # c\n d", d()),
         ("(?x)[a b]", d()),
     ]
@@ -211,9 +193,6 @@ fn first_difference(expected: &str, actual: &str) -> String {
     )
 }
 
-/// Every documented rejection must actually be rejected -- with the documented
-/// message -- and must be a pattern upstream *accepts*, so the row really is a
-/// web-only divergence rather than a plain syntax error.
 #[test]
 fn documented_rejections_hold() {
     for row in matrix::REJECTIONS {
@@ -247,18 +226,17 @@ fn documented_rejections_hold() {
     }
 }
 
-/// Patterns that are close to a rejected shape but must still translate.
 #[test]
 fn near_misses_are_accepted() {
     for pattern in [
-        "(?i)é",      // uniform case-insensitivity rides the JS flag
-        r"(?i)\p{L}", // ...including over property classes
-        r"(?:\b)*",   // always-empty, capture-free body
-        r"(\w)+",     // every iteration sets the group
-        r"(?:(a)b)+", // ...even nested
-        "(?:a?)?",    // at most one iteration
-        "(?:a?)??",   // lazy, at most one iteration
-        r"\z?",       // a conditional zero-width body keeps its `?`
+        "(?i)é",
+        r"(?i)\p{L}",
+        r"(?:\b)*",
+        r"(\w)+",
+        r"(?:(a)b)+",
+        "(?:a?)?",
+        "(?:a?)??",
+        r"\z?",
         r"\p{Alphabetic}",
     ] {
         let result = transpile(pattern, &Options::default());
@@ -273,9 +251,6 @@ fn near_misses_are_accepted() {
 
 const SUPPORT_MD: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/SUPPORT.md");
 
-/// `SUPPORT.md` is generated from `tests/support/matrix.rs`, which is the same
-/// table the rejection tests execute -- so the docs cannot drift from what the
-/// code actually does.
 #[test]
 fn support_md_is_current() {
     let rendered = render_support_md();

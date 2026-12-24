@@ -1,8 +1,3 @@
-//! Shared host-side test plumbing: drive the Node shim, and translate its
-//! UTF-16 answers into the UTF-8 offsets the public API promises.
-//!
-//! Only compiled on native targets (it shells out to `node`).
-
 #![allow(dead_code)]
 
 use std::io::Write;
@@ -10,17 +5,14 @@ use std::process::{Command, Stdio};
 
 use regex_wasm_bindgen::__internal::{transpile, Error, OffsetMap, Options};
 
-/// One case handed to the shim.
 #[derive(Clone, Debug)]
 pub struct JsCase {
     pub source: String,
     pub flags: String,
     pub haystack: String,
-    /// UTF-16 start offset for an `*_at`-style probe, if any.
     pub at: Option<usize>,
 }
 
-/// A match, as capture-group spans in UTF-8 byte offsets.
 pub type Spans = Vec<Option<(usize, usize)>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +25,6 @@ pub enum JsOutcome {
     },
 }
 
-/// Runs a whole batch through one `node` process.
 pub fn run_js(cases: &[JsCase]) -> Vec<JsOutcome> {
     if cases.is_empty() {
         return Vec::new();
@@ -92,8 +83,6 @@ fn parse_outcome(line: &str, haystack: &str) -> JsOutcome {
             let is_match = fields.next() == Some("1");
             let matches_raw = fields.next().unwrap_or("");
             let at_raw = fields.next().unwrap_or("");
-            // One cursor for the whole result set: offsets arrive in order, so
-            // this is a single linear pass over the haystack.
             let mut map = OffsetMap::new(haystack);
             let matches = if matches_raw.is_empty() {
                 Vec::new()
@@ -122,8 +111,6 @@ fn parse_outcome(line: &str, haystack: &str) -> JsOutcome {
 }
 
 fn decode_spans(raw: &str, map: &mut OffsetMap<'_>) -> Spans {
-    // Group spans within one match are not sorted, so resolve them against a
-    // scratch cursor that is allowed to rewind.
     raw.split(',')
         .map(|g| {
             if g == "-" {
@@ -154,7 +141,6 @@ fn json_string(s: &str, out: &mut String) {
     out.push('"');
 }
 
-/// Transpiles and packages a pattern for the shim.
 pub fn js_case(
     pattern: &str,
     opts: &Options,

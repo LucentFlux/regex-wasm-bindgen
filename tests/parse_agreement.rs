@@ -1,19 +1,8 @@
-//! The hand-rolled parser must accept and reject exactly what `regex` does.
-//!
-//! Runs on the host only (it needs the real crate to compare against), and
-//! needs neither Node nor a wasm toolchain, so it is part of the fast inner
-//! loop. The differential fuzzer covers the same ground on generated input;
-//! this file pins the edge cases by hand.
-
-// Kept as a braced group rather than a bare `regex_wasm_bindgen::RegexBuilder`:
-// rustfmt versions disagree about whether `__internal` sorts before or after an
-// unbraced sibling segment, and a braced group sorts last under all of them.
+// Kept braced so different rustfmt versions agree on import sort order relative to `__internal`.
 use regex_wasm_bindgen::__internal::{escape_hand_rolled, transpile, Options};
 use regex_wasm_bindgen::{escape, RegexBuilder};
 
-/// Patterns exercising the corners of the grammar, valid and invalid alike.
 const PATTERNS: &[&str] = &[
-    // escapes
     r"\A",
     r"\z",
     r"\Z",
@@ -82,7 +71,6 @@ const PATTERNS: &[&str] = &[
     r"\p{ Uppercase_Letter }",
     r"\é",
     r"\☃",
-    // repetition
     "a?",
     "a*",
     "a+",
@@ -107,7 +95,6 @@ const PATTERNS: &[&str] = &[
     "a??",
     "a{2,3}?",
     "a{4294967296}",
-    // groups and flags
     "(a)",
     "(?:a)",
     "(?<n>a)",
@@ -142,7 +129,6 @@ const PATTERNS: &[&str] = &[
     "(?R).",
     "(?u)a",
     "(?-u)a",
-    // classes
     "[a]",
     "[]",
     "[]a]",
@@ -176,7 +162,6 @@ const PATTERNS: &[&str] = &[
     "[\\]]",
     "[é]",
     "[😀-😂]",
-    // ascii mode
     r"(?-u)\w",
     r"(?-u)\W",
     r"(?-u)\d",
@@ -193,13 +178,11 @@ const PATTERNS: &[&str] = &[
     r"(?-u)[é]",
     r"(?-u)\p{L}",
     r"(?-u)\b",
-    // whitespace mode
     "(?x) a b",
     "(?x)[a b]",
     "(?x)a\\ b",
     "(?x)a#c\nb",
     "(?x)a{ 2 , 3 }",
-    // assorted
     "",
     "|",
     "a|",
@@ -233,8 +216,6 @@ fn accept_reject_matches_upstream() {
                     .is_ok();
                 let ours = transpile(pattern, &opts);
                 let accepted = ours.is_ok();
-                // A documented web-backend rejection is allowed to differ:
-                // upstream accepts it, we refuse it loudly. Nothing else may.
                 let allowed = upstream
                     && ours
                         .as_ref()
@@ -267,7 +248,6 @@ fn accept_reject_matches_upstream() {
     );
 }
 
-/// The nest limit is honoured, and is the same default as upstream.
 #[test]
 fn nest_limit() {
     let deep = format!("{}a{}", "(".repeat(300), ")".repeat(300));
@@ -284,10 +264,6 @@ fn nest_limit() {
     };
     assert!(transpile(&shallow, &opts).is_err());
 
-    // Stacked quantifiers nest too. Beyond the acceptance divergence, an
-    // uncounted chain overflows the stack in the recursive analyze/emit/`Drop`
-    // passes instead of returning an `Error` -- which in wasm traps the module.
-    // 5000 is deliberately past the depth that used to abort the process.
     for n in [300usize, 1000, 5000] {
         let pattern = format!("a{}", "?".repeat(n));
         assert_eq!(
@@ -297,7 +273,6 @@ fn nest_limit() {
             n
         );
     }
-    // Same for counted repetitions and for class nesting.
     let counted = format!("a{}", "{1}".repeat(1000));
     assert!(transpile(&counted, &Options::default()).is_err());
     let classes = format!("{}a{}", "[".repeat(400), "]".repeat(400));
@@ -307,9 +282,6 @@ fn nest_limit() {
     );
 }
 
-/// The hand-rolled `escape` must be byte-identical to upstream's, over all of
-/// ASCII plus a Unicode sample: native re-exports upstream's implementation and
-/// the web backend uses ours, so the drop-in claim depends on exact agreement.
 #[test]
 fn escape_is_byte_identical_to_upstream() {
     let mut sample: Vec<String> = (0u8..=127).map(|b| (b as char).to_string()).collect();

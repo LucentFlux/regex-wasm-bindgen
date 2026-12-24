@@ -1,6 +1,3 @@
-//! A realistic-ish regex workload, so the size comparison measures what a user
-//! would actually pull in rather than an empty crate.
-
 #![cfg_attr(feature = "baseline", allow(unused))]
 
 #[cfg(feature = "upstream")]
@@ -10,8 +7,6 @@ use regex_wasm_bindgen::Regex;
 
 use std::sync::OnceLock;
 
-// The baseline build keeps the same shape and the same string handling, minus
-// any regex engine, so the difference is attributable to the engine alone.
 #[cfg(feature = "baseline")]
 mod baseline_stub {
     pub struct Regex(&'static str);
@@ -62,8 +57,6 @@ fn words() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)\b\w+\b").unwrap())
 }
 
-/// Leaks a buffer for `ci/bench-report.sh` to write its haystack into. Bench
-/// builds only: the size builds must stay exactly the shipped shape.
 #[cfg(feature = "bench")]
 #[no_mangle]
 pub extern "C" fn bench_alloc(len: usize) -> *mut u8 {

@@ -1,30 +1,3 @@
-//! Hand-rolled parser for the `regex 1.11` pattern grammar.
-//!
-//! It exists so the web build never pulls in `regex-syntax` (DESIGN.md 1, goal
-//! 5). It is deliberately shaped to accept and reject exactly what upstream
-//! accepts and rejects -- `tests/parse_agreement.rs` pins that against the real
-//! crate on native.
-//!
-//! Inline flags are resolved here rather than kept in the tape: `(?i)` mutates
-//! the flag set for the remainder of the enclosing group (later alternation
-//! branches included, matching upstream), and every node records the effective
-//! flags at its position.
-//!
-//! # Shape
-//!
-//! Recursive descent, appending to a post-order [`Tape`]: a production records
-//! [`Tape::mark`] on the way in, lets its children append themselves, and then
-//! pushes its own node, which closes the subtree. Nothing is returned but
-//! "did this produce a node", so no production allocates and no `Box` is ever
-//! taken.
-//!
-//! Nothing here builds a `String` either. Group names, POSIX class names and
-//! word-boundary names are all contiguous in the pattern, so they stay spans;
-//! `{m,n}` bounds accumulate into a `u32` as they are read; and a `\p{...}`
-//! body -- the one piece `x` mode can interleave whitespace and comments into,
-//! so the one piece that is *not* contiguous -- is appended to the tape's own
-//! scratch and split there.
-
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -34,9 +7,6 @@ use crate::syntax::tape::*;
 
 pub struct Parsed {
     pub tape: Tape,
-    /// Indexed by capture-group number: the span of each group's name in the
-    /// pattern, empty for the unnamed ones. Slot 0 is the implicit whole-match
-    /// group and is always empty.
     pub capture_names: Vec<Span>,
 }
 
@@ -44,12 +14,9 @@ pub fn parse(pattern: &str, opts: &Options) -> Result<Parsed, Error> {
     Parser::new(pattern, opts).parse()
 }
 
-/// The primitive an escape sequence denotes, before we know whether we are
-/// inside a character class (where assertions are illegal).
 #[derive(Clone, Copy)]
 enum Prim {
     Literal(char),
-    /// `\xHH`: upstream reads this as a raw byte, not a character.
     ByteLiteral(char),
     Perl {
         kind: PerlKind,
@@ -66,10 +33,6 @@ enum Prim {
 
 struct Parser<'p> {
     pattern: &'p str,
-    /// Byte offset into `pattern`, always on a character boundary. A cursor
-    /// rather than a materialised `Vec<(usize, char)>`: the spans the tape
-    /// wants are byte offsets anyway, so the index was only ever a detour
-    /// through an O(pattern) allocation and the `char_indices` iterator monos.
     pos: usize,
     opts: Options,
     tape: Tape,
@@ -86,17 +49,11 @@ impl<'p> Parser<'p> {
             opts: opts.clone(),
             tape: Tape::new(),
             capture_index: 0,
-            // Slot 0 is the implicit whole-match group, which is never named.
             capture_names: vec![Span::default()],
             depth: 0,
         }
     }
 
-    // ---------------------------------------------------------------- cursor
-
-    /// Everything left to read. `get` rather than `[..]`: the cursor is always
-    /// in bounds and on a boundary, and the fallible form compiles without the
-    /// slice-index panic (and its message strings).
     fn rest(&self) -> &'p str {
         self.pattern.get(self.pos..).unwrap_or("")
     }
@@ -109,13 +66,10 @@ impl<'p> Parser<'p> {
         self.rest().chars().nth(n)
     }
 
-    /// Byte offset of the cursor (end of pattern at EOF).
     fn offset(&self) -> usize {
         self.pos
     }
 
-    /// The pattern text between two byte offsets, both of which always come
-    /// from the cursor and so are always on boundaries.
     fn slice(&self, start: usize, end: usize) -> &'p str {
         self.pattern.get(start..end).unwrap_or("")
     }
@@ -149,8 +103,6 @@ impl<'p> Parser<'p> {
         Span::new(self.pos, end)
     }
 
-    /// `x` mode: whitespace and `#` comments are ignored, inside character
-    /// classes as well as outside them (upstream does the same).
     fn skip_space(&mut self, flags: &Flags) {
         if !flags.ignore_whitespace {
             return;
@@ -171,8 +123,6 @@ impl<'p> Parser<'p> {
         }
     }
 
-    // ---------------------------------------------------------------- errors
-
     fn err<T>(&self, span: Span, code: ErrorCode) -> Result<T, Error> {
         Err(Error::new(self.pattern, span, code))
     }
@@ -190,19 +140,14 @@ impl<'p> Parser<'p> {
         Ok(())
     }
 
-    // ------------------------------------------------------------------ tape
-
     fn node(&self, kind: NodeKind, flags: &Flags, span: Span) -> Node {
         Node::new(kind, NodeFlags::new(flags), span)
     }
-
-    // ----------------------------------------------------------------- entry
 
     fn parse(mut self) -> Result<Parsed, Error> {
         let mut flags = self.opts.flags;
         self.parse_alternate(&mut flags)?;
         if self.peek().is_some() {
-            // The only way to stop early is an unmatched `)`.
             return self.err(self.span_here(), ErrorCode::UnopenedGroup);
         }
         Ok(Parsed {
@@ -243,10 +188,7 @@ impl<'p> Parser<'p> {
             };
             match c {
                 '|' | ')' => break,
-                // A `{` reaching the top of this loop has nothing before it to
-                // repeat -- `parse_repeat_suffix` would have eaten it
-                // otherwise. Upstream treats that as an error rather than as a
-                // literal brace, and so does a bare `(?i){2}`.
+                // Bare `{` with no preceding atom (including `(?i){2}`) is an error in upstream, not a literal.
                 '*' | '+' | '?' | '{' => {
                     return self.err(self.span_here(), ErrorCode::RepetitionMissingExpression)
                 }
@@ -254,8 +196,6 @@ impl<'p> Parser<'p> {
             }
             let atom_mark = self.tape.mark();
             let atom_start = self.offset();
-            // A bare `(?i)` directive contributes no node; it has already
-            // rewritten `flags` for everything that follows.
             if self.parse_atom(flags)? {
                 self.parse_repeat_suffix(atom_mark, atom_start, flags)?;
                 items += 1;
@@ -277,17 +217,10 @@ impl<'p> Parser<'p> {
         Ok(())
     }
 
-    // ------------------------------------------------------------ repetition
-
-    /// Stacked quantifiers (`a`, then `?`, then `?`, ...) nest just like groups
-    /// do in upstream's tree, so each one spends a level of the nesting budget.
-    /// Without this, `a` followed by thousands of `?`s is accepted where
-    /// upstream rejects it.
+    // Stacked quantifiers consume nesting depth per quantifier to match upstream `nest_limit`.
     fn parse_repeat_suffix(&mut self, mark: u32, start: usize, flags: &Flags) -> Result<(), Error> {
         let base = self.depth;
         let out = self.parse_repeat_chain(mark, start, flags);
-        // The chain ends with this atom, so release its levels before the next
-        // one: `a*b*c*` is three atoms side by side, not three levels deep.
         self.depth = base;
         out
     }
@@ -317,7 +250,6 @@ impl<'p> Parser<'p> {
         Ok(())
     }
 
-    /// `?` after a quantifier makes it lazy; `(?U)` swaps the default.
     fn parse_greedy(&mut self, flags: &Flags) -> bool {
         self.skip_space(flags);
         let mut greedy = true;
@@ -375,9 +307,6 @@ impl<'p> Parser<'p> {
         Ok(())
     }
 
-    /// The bound accumulates as it is read rather than into a digit buffer, but
-    /// an overflow is still reported only once the whole run has been consumed:
-    /// the error's span covers every digit written, however many that is.
     fn parse_decimal(&mut self, flags: &Flags, start: usize) -> Result<Option<u32>, Error> {
         let mut value: u32 = 0;
         let mut any = false;
@@ -415,16 +344,10 @@ impl<'p> Parser<'p> {
         }
     }
 
-    // ------------------------------------------------------------------ atom
-
-    /// Parses one atom, reporting whether it produced a node. Only a bare
-    /// `(?flags)` directive does not.
     fn parse_atom(&mut self, flags: &mut Flags) -> Result<bool, Error> {
         let start = self.offset();
         let c = match self.peek() {
             Some(c) => c,
-            // Unreachable: the caller breaks at EOF. Returning rather than
-            // panicking keeps the message out of the binary.
             None => return Ok(false),
         };
         match c {
@@ -469,8 +392,6 @@ impl<'p> Parser<'p> {
         }
     }
 
-    /// An escape used *outside* a character class. `\d` and `\p{...}` become
-    /// one-item classes, which is what they are.
     fn push_prim(&mut self, prim: Prim, flags: &Flags, span: Span) {
         let mark = self.tape.mark();
         match prim {
@@ -498,11 +419,9 @@ impl<'p> Parser<'p> {
         self.tape.push(mark, class);
     }
 
-    // ----------------------------------------------------------------- group
-
     fn parse_group(&mut self, outer_flags: &mut Flags) -> Result<bool, Error> {
         let start = self.offset();
-        self.bump(); // '('
+        self.bump();
         self.enter(self.span_from(start))?;
         let result = self.parse_group_body(outer_flags, start);
         self.depth -= 1;
@@ -515,7 +434,7 @@ impl<'p> Parser<'p> {
             self.parse_capture_body(outer_flags, start, index)?;
             return Ok(true);
         }
-        self.bump(); // '?'
+        self.bump();
         match self.peek() {
             None => self.err(self.span_from(start), ErrorCode::UnclosedGroup),
             Some('=') | Some('!') => self.err(self.span_from(start), ErrorCode::Lookaround),
@@ -534,7 +453,6 @@ impl<'p> Parser<'p> {
         }
     }
 
-    /// The `(...)` after the group's introducer, plus the `Capture` node.
     fn parse_capture_body(
         &mut self,
         outer_flags: &Flags,
@@ -585,7 +503,6 @@ impl<'p> Parser<'p> {
         Ok(true)
     }
 
-    /// `(?flags)` (a directive) or `(?flags:...)` / `(?:...)` (a scoped group).
     fn parse_flag_group(&mut self, outer_flags: &mut Flags, start: usize) -> Result<bool, Error> {
         let mut flags = *outer_flags;
         let mut negating = false;
@@ -632,7 +549,7 @@ impl<'p> Parser<'p> {
         }
         if self.eat(')') {
             if seen == 0 {
-                // `(?)` has nothing to say.
+                // Empty `(?)` errors as `RepetitionMissingExpression` in upstream.
                 return self.err(
                     self.span_from(start),
                     ErrorCode::RepetitionMissingExpression,
@@ -659,7 +576,6 @@ impl<'p> Parser<'p> {
         Ok(())
     }
 
-    /// `name` is the span of the group's name, empty for an unnamed group.
     fn next_capture(&mut self, name: Span, span: Span) -> Result<u32, Error> {
         if !name.is_empty() {
             let text = self.slice(name.start as usize, name.end as usize);
@@ -676,8 +592,6 @@ impl<'p> Parser<'p> {
         Ok(self.capture_index)
     }
 
-    // ---------------------------------------------------------------- escape
-
     fn parse_escape(&mut self, flags: &Flags) -> Result<Prim, Error> {
         let start = self.offset();
         debug_assert!(self.peek() == Some('\\'));
@@ -693,9 +607,7 @@ impl<'p> Parser<'p> {
                     return self.err(self.span_from(start), ErrorCode::Backreference);
                 }
                 if c > '7' {
-                    // With octal enabled `\8`/`\9` are not backreferences --
-                    // they are simply not valid escapes, which is what upstream
-                    // reports.
+                    // With `octal` enabled, `\8`/`\9` are unrecognized escapes rather than backreferences.
                     self.bump();
                     return self.err(self.span_from(start), ErrorCode::UnrecognizedEscape);
                 }
@@ -745,15 +657,11 @@ impl<'p> Parser<'p> {
         })
     }
 
-    /// `\b`, or one of `\b{start}`, `\b{end}`, `\b{start-half}`, `\b{end-half}`.
-    ///
-    /// `\b{5}` must stay a *repetition* of `\b`, so a brace whose contents do
-    /// not look like a boundary name is left for the quantifier parser.
+    // `\b{5}` must remain a repetition of `\b`; only commit on `{` followed by ASCII alphabetic.
     fn parse_word_boundary(&mut self, start: usize) -> Result<AssertionKind, Error> {
         if self.peek() != Some('{') {
             return Ok(AssertionKind::WordBoundary);
         }
-        // Only commit if the first byte inside could not begin a repetition.
         match self.peek_at(1) {
             Some(c) if c.is_ascii_alphabetic() => {}
             _ => return Ok(AssertionKind::WordBoundary),
@@ -798,12 +706,9 @@ impl<'p> Parser<'p> {
                 _ => break,
             }
         }
-        // At most 0o777, always a valid scalar value.
         char::from_u32(value).unwrap_or('\0')
     }
 
-    /// Returns the character, plus whether it was written in the fixed
-    /// two-digit `\xHH` form that upstream treats as a raw byte.
     fn parse_hex(&mut self, flags: &Flags, start: usize) -> Result<(char, bool), Error> {
         let kind = self.bump().unwrap_or('x');
         self.skip_space(flags);
@@ -870,10 +775,6 @@ impl<'p> Parser<'p> {
         }
     }
 
-    /// A `\p{...}` query, recorded exactly as written (canonicalization happens
-    /// at emit). The body goes into the tape's scratch rather than staying a
-    /// span, because `x` mode can put whitespace -- and whole `#` comments --
-    /// between any two of its characters.
     fn parse_prop(&mut self, flags: &Flags, start: usize) -> Result<Prim, Error> {
         let negated = self.peek() == Some('P');
         self.bump();
@@ -906,16 +807,13 @@ impl<'p> Parser<'p> {
         let aux = self.tape.push_prop(key, value);
         Ok(Prim::Prop {
             aux,
-            // `\p{sc!=Greek}` is `\P{sc=Greek}`, and `\P{sc!=Greek}` un-negates.
             negated: negated ^ not_equal,
             has_key: key.is_some(),
             span: self.span_from(start),
         })
     }
 
-    /// Splits the body appended since `body_start` into key and value ranges,
-    /// plus whether the separator was `!=`. Upstream checks the three
-    /// separators in exactly this order.
+    // Upstream checks `!=`, `:`, `=` in that exact order.
     #[allow(clippy::type_complexity)]
     fn split_prop_body(&self, body_start: usize) -> (Option<(u32, u32)>, (u32, u32), bool) {
         let end = self.tape.text_len();
@@ -939,11 +837,6 @@ impl<'p> Parser<'p> {
         (None, (body_start as u32, end as u32), false)
     }
 
-    // ------------------------------------------------------------- character
-    // ------------------------------------------------------------- classes
-
-    /// Parses a bracketed class, cursor at the opening `[`, and pushes its
-    /// `Class` node.
     fn parse_class(&mut self, flags: Flags) -> Result<(), Error> {
         let start = self.offset();
         debug_assert!(self.peek() == Some('['));
@@ -953,18 +846,16 @@ impl<'p> Parser<'p> {
         result
     }
 
-    // The final `flush!` clears the pending union on the way out; those writes
-    // are dead by construction rather than by accident.
+    // The final `flush!` resets the pending union on exit; those writes are dead by design, hence the allow.
     #[allow(unused_assignments)]
     fn parse_class_inner(&mut self, flags: Flags, start: usize) -> Result<(), Error> {
         let mark = self.tape.mark();
-        self.bump(); // '['
+        self.bump();
         self.skip_space(&flags);
         let negated = self.eat('^');
         self.skip_space(&flags);
 
-        // Leading `-`s, and a leading `]`, are literals: an empty class cannot
-        // be written, so those positions are unambiguous.
+        // Leading `-`s and a leading `]` are literals.
         let mut union_mark = self.tape.mark();
         let mut union_len = 0u32;
         while self.peek() == Some('-') {
@@ -979,9 +870,6 @@ impl<'p> Parser<'p> {
             self.bump();
         }
 
-        // The accumulated left-hand side, once there is one, is always the
-        // subtree that starts at `mark` -- everything appended since belongs to
-        // this class -- so it needs no index of its own.
         let mut acc = false;
         let mut pending: Option<SetOp> = None;
 
@@ -1056,10 +944,9 @@ impl<'p> Parser<'p> {
         self.tape.leaf(node);
     }
 
-    /// `[:alpha:]` / `[:^alpha:]`. Does not advance unless it matches.
     fn maybe_parse_posix_class(&mut self, flags: &Flags) -> Result<bool, Error> {
         let save = self.pos;
-        self.bump(); // '['
+        self.bump();
         if !self.eat(':') {
             self.pos = save;
             return Ok(false);
@@ -1105,8 +992,7 @@ impl<'p> Parser<'p> {
     fn parse_class_range(&mut self, flags: &Flags) -> Result<(), Error> {
         let start = self.offset();
         let first = self.parse_class_item(flags)?;
-        // Taken before `skip_space`, so under `x` mode the span covers the
-        // item's own text, not the whitespace after it.
+        // Capture `first_span` before `skip_space` so `x`-mode whitespace is excluded.
         let first_span = self.span_from(start);
         self.skip_space(flags);
         let is_range =
@@ -1115,7 +1001,7 @@ impl<'p> Parser<'p> {
             self.push_class_item(first, flags, first_span);
             return Ok(());
         }
-        self.bump(); // '-'
+        self.bump();
         self.skip_space(flags);
         let second = self.parse_class_item(flags)?;
         let (lo, hi) = match (first, second) {
@@ -1135,11 +1021,6 @@ impl<'p> Parser<'p> {
         Ok(())
     }
 
-    /// Appends the node for one class item, at `span` (the item's own text;
-    /// a `Prop` keeps the span it recorded for itself). Assertions never reach
-    /// here -- `parse_class_item` rejects them, and `push_prim` handles them
-    /// itself -- so the arm folds into the literal one rather than costing a
-    /// panic.
     fn push_class_item(&mut self, prim: Prim, flags: &Flags, span: Span) {
         let node = match prim {
             Prim::Perl { kind, negated } => self
@@ -1217,7 +1098,5 @@ fn is_escapeable_character(c: char) -> bool {
     if !c.is_ascii() {
         return false;
     }
-    // Letters and digits stay reserved (digits are octal or an error), and
-    // `<`/`>` are word-boundary assertions.
     !matches!(c, '0'..='9' | 'A'..='Z' | 'a'..='z' | '<' | '>')
 }

@@ -1,26 +1,8 @@
 #!/usr/bin/env python3
-"""Reads function names and body sizes out of a `.wasm` module.
-
-Used by `ci/size-report.sh` for two jobs: printing the largest functions in the
-job summary (so an over-budget report says what to go and shrink), and asserting
-that `core::fmt::write` is not in the binary. Both need the name section, so the
-module has to be built with `CARGO_PROFILE_RELEASE_STRIP=none` and optimised
-with `wasm-opt -g`.
-
-This is a few dozen lines of section walking rather than a `twiggy` dependency:
-it needs no network, no toolchain, and no version pin, and the two questions it
-answers are exactly the two the size report asks.
-
-    wasm-symbols.py --top 10 module.wasm
-    wasm-symbols.py --find 4core3fmt5write module.wasm
-
-`--find`'s exit status is the opposite of grep's, because here a match is the
-failure: it exits 0 when it finds nothing (the binary is clean) and 1 when it
-finds something, printing the offending names. That way the caller's success
-branch is the good one and an assertion is a plain `if`.
-"""
 
 import sys
+
+USAGE = "usage: wasm-symbols.py (--top N | --find PATTERN...) <module.wasm>"
 
 
 def leb(b, i):
@@ -45,33 +27,31 @@ def sections(b):
 
 
 def imported_functions(payload):
-    """Imported functions occupy the low function indices, before the code
-    section's own, so the name map cannot be read without counting them."""
     count, i = leb(payload, 0)
     funcs = 0
     for _ in range(count):
-        for _ in range(2):  # module, field
+        for _ in range(2):
             n, i = leb(payload, i)
             i += n
         kind = payload[i]
         i += 1
-        if kind == 0:  # function
+        if kind == 0:
             funcs += 1
             _, i = leb(payload, i)
-        elif kind == 1:  # table
+        elif kind == 1:
             i += 1
             limits = payload[i]
             i += 1
             _, i = leb(payload, i)
             if limits & 1:
                 _, i = leb(payload, i)
-        elif kind == 2:  # memory
+        elif kind == 2:
             limits = payload[i]
             i += 1
             _, i = leb(payload, i)
             if limits & 1:
                 _, i = leb(payload, i)
-        elif kind == 3:  # global
+        elif kind == 3:
             i += 2
         else:
             raise SystemExit(f"unhandled import kind {kind}")
@@ -89,7 +69,6 @@ def body_sizes(payload):
 
 
 def function_names(payload):
-    """Subsection 1 of the `name` custom section: index -> name."""
     n, i = leb(payload, 0)
     if payload[i : i + n] != b"name":
         return {}
@@ -128,7 +107,6 @@ ESCAPES = {
 
 
 def strip_hash(name):
-    """Drops the trailing `::h<16 hex>` disambiguator."""
     i = name.rfind("::h")
     if i != -1 and len(name) - i == 19 and all(c in "0123456789abcdef" for c in name[i + 3 :]):
         return name[:i]
@@ -136,12 +114,6 @@ def strip_hash(name):
 
 
 def demangle(name):
-    """Legacy Rust mangling (`_ZN<len><part>...E`), enough for a summary table.
-
-    Anything that does not parse comes back unchanged, which is the right answer
-    for `probe`, for the wasm-bindgen shims, and for the names wasm-bindgen has
-    already demangled on its way through.
-    """
     if not name.startswith("_ZN") or not name.endswith("E"):
         return strip_hash(name)
     parts, i, body = [], 3, name[:-1]
@@ -155,7 +127,7 @@ def demangle(name):
         parts.append(body[j : j + n])
         i = j + n
     if parts and len(parts[-1]) == 17 and parts[-1].startswith("h"):
-        parts.pop()  # the trailing disambiguating hash
+        parts.pop()
     out = "::".join(parts)
     for k, v in ESCAPES.items():
         out = out.replace(k, v)
@@ -179,7 +151,7 @@ def read(path):
 
 def main(argv):
     if len(argv) < 4 or argv[1] not in ("--top", "--find"):
-        raise SystemExit(__doc__)
+        raise SystemExit(USAGE)
     funcs = read(argv[-1])
     if not any("::" in n or n.startswith("_ZN") for n, _ in funcs):
         raise SystemExit("error: no name section; build with -g and STRIP=none")

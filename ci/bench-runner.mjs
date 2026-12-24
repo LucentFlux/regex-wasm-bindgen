@@ -1,18 +1,6 @@
-// Times the size probe's `probe` entry point through the wasm-bindgen glue
-// that `ci/bench-report.sh` generated. One argument: the glue's .js path; the
-// matching `_bg.wasm` sits next to it.
-//
-// Prints a single line, `<score> <ms_per_call> <calls_per_sec>`. The score is
-// the probe's checksum over the haystack: bench-report.sh asserts it is equal
-// across engines, so the comparison is known to time the same answers rather
-// than two workloads that quietly diverged.
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-// The same log-shaped text for every engine and every run: timestamps for the
-// capture/replace patterns, plenty of words for the iteration patterns, and a
-// sprinkle of non-ASCII so the web backend's UTF-8<->UTF-16 offset mapping is
-// in the loop rather than skipped by an all-ASCII fast path.
 function haystack() {
   const lines = [];
   for (let i = 0; i < 400; i++) {
@@ -38,7 +26,6 @@ new Uint8Array(wasm.memory.buffer).set(bytes, ptr);
 
 const score = wasm.probe(ptr, bytes.length) >>> 0;
 
-// `sink` keeps every call's result live so nothing can be optimized away.
 let sink = 0;
 function round(minMs) {
   let calls = 0;
@@ -52,8 +39,6 @@ function round(minMs) {
   return (t - t0) / calls;
 }
 
-// Warm up past first-call costs (regex compilation, JIT tiers), then take the
-// median of five rounds so one scheduler hiccup cannot set the headline number.
 round(300);
 const rounds = Array.from({ length: 5 }, () => round(400)).sort((a, b) => a - b);
 const msPerCall = rounds[2];
