@@ -279,7 +279,7 @@ type Case = (String, Options, String);
 
 fn compare_all(cases: &[Case], report: &mut Report) {
     let mut js_cases = Vec::new();
-    // Slice JS captures to `groups` below because JS still reports slots for `{0}` groups upstream deletes.
+    // Third element: the capture-slot count we claim; JS still reports slots for `{0}` groups upstream deletes.
     let mut live: Vec<(&Case, Regex, usize)> = Vec::new();
 
     for case in cases {

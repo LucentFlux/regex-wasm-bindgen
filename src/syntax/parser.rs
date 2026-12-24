@@ -846,7 +846,7 @@ impl<'p> Parser<'p> {
         result
     }
 
-    // Final `flush!` clears pending state on exit.
+    // The final `flush!` resets the pending union on exit; those writes are dead by design, hence the allow.
     #[allow(unused_assignments)]
     fn parse_class_inner(&mut self, flags: Flags, start: usize) -> Result<(), Error> {
         let mark = self.tape.mark();
