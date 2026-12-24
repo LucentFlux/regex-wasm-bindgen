@@ -447,6 +447,33 @@ fn bytes_surface() {
     assert_eq!(caps.get_match().range(), 0..2);
 }
 
+/// Items the web backend must *not* have, because upstream does not: code using
+/// one would compile for the web and break natively. This is a compile-time
+/// check, and each half stops compiling if the item it is about appears.
+fn _absent_items(caps: &Captures<'_>, locs: &CaptureLocations, set: &SetMatches) {
+    // An inherent `is_empty` would win over this one and return a `bool`.
+    struct NoSuchMethod;
+    trait Fallback {
+        fn is_empty(&self) -> NoSuchMethod {
+            NoSuchMethod
+        }
+    }
+    impl Fallback for Captures<'_> {}
+    impl Fallback for CaptureLocations {}
+    impl Fallback for SetMatches {}
+    let _: [NoSuchMethod; 3] = [caps.is_empty(), locs.is_empty(), set.is_empty()];
+
+    // If the type were `Clone`, both impls would apply and `_` would be
+    // ambiguous.
+    struct IsClone;
+    trait NotClone<Marker> {
+        fn check() {}
+    }
+    impl<T> NotClone<()> for T {}
+    impl<T: Clone> NotClone<IsClone> for T {}
+    <SetMatchesIntoIter as NotClone<_>>::check();
+}
+
 /// `Replacer` must be usable as a bound, not just through the blanket impls.
 fn _replacer_bound<R: Replacer>(re: &Regex, haystack: &str, rep: R) -> String {
     re.replace_all(haystack, rep).into_owned()

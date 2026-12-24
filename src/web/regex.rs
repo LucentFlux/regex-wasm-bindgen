@@ -451,14 +451,10 @@ impl<'h> Captures<'h> {
     }
 
     /// The number of capture groups, including the implicit whole match.
+    // Upstream has no `is_empty`, so calling one must not compile here either.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.spans.len()
-    }
-
-    /// True if there are no capture groups at all (never, in practice: group 0
-    /// always exists).
-    pub fn is_empty(&self) -> bool {
-        self.spans.is_empty()
     }
 
     /// Expands `replacement` into `dst`, interpolating capture references.
@@ -593,13 +589,10 @@ impl CaptureLocations {
     }
 
     /// The number of capture groups, including the implicit whole match.
+    // Upstream has no `is_empty`, so calling one must not compile here either.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.spans.len()
-    }
-
-    /// True if there are no capture groups at all.
-    pub fn is_empty(&self) -> bool {
-        self.spans.is_empty()
     }
 }
 

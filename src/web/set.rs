@@ -149,13 +149,10 @@ impl SetMatches {
     }
 
     /// The number of patterns in the originating set.
+    // Upstream has no `is_empty`, so calling one must not compile here either.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.matched.len()
-    }
-
-    /// True if the originating set was empty.
-    pub fn is_empty(&self) -> bool {
-        self.matched.is_empty()
     }
 
     /// The indices of the patterns that matched.
@@ -188,7 +185,7 @@ impl<'a> IntoIterator for &'a SetMatches {
 }
 
 /// An owning iterator over the indices that matched.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct SetMatchesIntoIter {
     matched: Vec<bool>,
     it: Range<usize>,
