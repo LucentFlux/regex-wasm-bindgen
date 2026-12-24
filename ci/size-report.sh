@@ -14,7 +14,7 @@ BUDGET_KIB=50
 # shadow-group bookkeeping -- and buys 89 entries off the vendored suite's skip
 # list, which is the parity metric this project is actually built around. There
 # was no headroom to absorb it: the crate measured 84,297 B against an 83 KiB
-# ceiling, and 93,665 B with the rewrite on the same toolchain.
+# ceiling, and 92,169 B with the rewrite on the same toolchain.
 #
 # This is a ratchet, not a budget: it exists to be lowered.
 CEILING_KIB=92

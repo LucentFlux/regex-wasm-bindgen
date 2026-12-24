@@ -15,7 +15,7 @@ regex = { package = "regex-wasm-bindgen", version = "1.13" }
 |---|---:|---:|---:|
 | baseline (no regex engine) | 17 KB | 6.6 KB | -- |
 | upstream `regex` | 790 KB | 197 KB | 755 KiB |
-| this crate (web backend) | 94 KB | 38 KB | 75 KiB |
+| this crate (web backend) | 92 KB | 38 KB | 74 KiB |
 
 ## Speed
 
