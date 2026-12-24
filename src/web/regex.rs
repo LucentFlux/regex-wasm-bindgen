@@ -376,12 +376,10 @@ impl<'h> Captures<'h> {
         SubCaptureMatches { caps: self, at: 0 }
     }
 
+    // Upstream has no `is_empty`, so calling one must not compile here either.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.spans.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.spans.is_empty()
     }
 
     pub fn expand(&self, replacement: &str, dst: &mut String) {
@@ -501,12 +499,10 @@ impl CaptureLocations {
         self.get(i)
     }
 
+    // Upstream has no `is_empty`, so calling one must not compile here either.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.spans.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.spans.is_empty()
     }
 }
 

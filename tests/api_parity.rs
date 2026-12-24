@@ -417,6 +417,30 @@ fn bytes_surface() {
     assert_eq!(caps.get_match().range(), 0..2);
 }
 
+// Compile-time check that the web backend lacks items upstream lacks.
+fn _absent_items(caps: &Captures<'_>, locs: &CaptureLocations, set: &SetMatches) {
+    // An inherent `is_empty` would win over this one and return a `bool`.
+    struct NoSuchMethod;
+    trait Fallback {
+        fn is_empty(&self) -> NoSuchMethod {
+            NoSuchMethod
+        }
+    }
+    impl Fallback for Captures<'_> {}
+    impl Fallback for CaptureLocations {}
+    impl Fallback for SetMatches {}
+    let _: [NoSuchMethod; 3] = [caps.is_empty(), locs.is_empty(), set.is_empty()];
+
+    // If the type were `Clone`, both impls would apply and `_` would be ambiguous.
+    struct IsClone;
+    trait NotClone<Marker> {
+        fn check() {}
+    }
+    impl<T> NotClone<()> for T {}
+    impl<T: Clone> NotClone<IsClone> for T {}
+    <SetMatchesIntoIter as NotClone<_>>::check();
+}
+
 fn _replacer_bound<R: Replacer>(re: &Regex, haystack: &str, rep: R) -> String {
     re.replace_all(haystack, rep).into_owned()
 }

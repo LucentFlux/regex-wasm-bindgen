@@ -118,12 +118,10 @@ impl SetMatches {
         self.matched[index]
     }
 
+    // Upstream has no `is_empty`, so calling one must not compile here either.
+    #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.matched.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.matched.is_empty()
     }
 
     pub fn iter(&self) -> SetMatchesIter<'_> {
@@ -154,7 +152,7 @@ impl<'a> IntoIterator for &'a SetMatches {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct SetMatchesIntoIter {
     matched: Vec<bool>,
     it: Range<usize>,
