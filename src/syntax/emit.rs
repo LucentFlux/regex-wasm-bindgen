@@ -44,8 +44,8 @@ const ASCII_RANGE: &str = "\\u{0}-\\u{7F}";
 /// pieces is a cross product, and `E{0,m}` unrolls into `m` copies, so nesting
 /// two of them multiplies. The allowance is per outermost repetition and is
 /// shared by everything nested inside it, which bounds the emitted program at
-/// `FILL_BUDGET` times the pattern rather than exponentially in it. It is what
-/// gives `size_limit` a meaning on this backend.
+/// `FILL_BUDGET` times the pattern rather than exponentially in it. It is fixed:
+/// the builder's `size_limit` is ignored on this backend and does not move it.
 const FILL_BUDGET: usize = 256;
 
 pub fn emit(

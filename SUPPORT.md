@@ -121,7 +121,7 @@ The same rewrite splits an unbounded repetition's body into alternatives that al
 
 Error contains: `expands to too many alternatives to emit`
 
-The rewrite for a nullable repetition body distributes concatenation over its factors' alternatives and unrolls `{n,m}` into `m` copies, both of which can blow up. Past a fixed budget the pattern is refused rather than turned into megabytes of `RegExp` source -- this is the one place `size_limit` has a meaning on the web backend.
+The rewrite for a nullable repetition body distributes concatenation over its factors' alternatives and unrolls `{n,m}` into `m` copies, both of which can blow up. Past a fixed budget, which `size_limit` does not change, the pattern is refused rather than turned into megabytes of `RegExp` source.
 
 ### `(?:(a)|b)+`
 
