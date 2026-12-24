@@ -29,7 +29,7 @@ use wasm_bindgen_test::wasm_bindgen_test;
 ///
 /// An entry belongs on this list only if it is a *documented* divergence --
 /// a pattern the web backend rejects (SUPPORT.md), or a behavioural caveat
-/// from README "Compatibility". A failure with no such story is a bug to fix,
+/// from README "Caveats". A failure with no such story is a bug to fix,
 /// not an entry to add.
 /// Entries end in `/` so that `foo/repeat2/` cannot accidentally also skip
 /// `foo/repeat2-no-multi/...` -- an over-broad entry silently hides coverage.
