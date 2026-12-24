@@ -11,6 +11,11 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/size-probe"
 
+# Seed the probe's gitignored lockfile from the root Cargo.lock so it stays on
+# the same `wasm-bindgen` version that CI installs (`wasm-bindgen-cli` requires
+# an exact version match) rather than drifting to newer crates.io releases.
+cp "$here/../Cargo.lock" Cargo.lock
+
 TARGET=wasm32-unknown-unknown
 # The design's target. Advisory: being over it is a review conversation.
 BUDGET_KIB=50
