@@ -30,7 +30,7 @@ which is a minute or so of work, and the reason the output is committed.
 Usage:
 
     ci/gen-unicode-names.py \\
-        ~/.cargo/registry/src/*/regex-syntax-0.8.11/src \\
+        ~/.cargo/registry/src/*/regex-syntax-0.8.12/src \\
         > src/syntax/unicode_names.rs
 
 `--check FILE` regenerates without writing and exits non-zero if `FILE` differs,

@@ -1,4 +1,4 @@
-//! Hand-rolled parser for the `regex 1.11` pattern grammar.
+//! Hand-rolled parser for the `regex 1.13` pattern grammar.
 //!
 //! It exists so the web build never pulls in `regex-syntax` (DESIGN.md 1, goal
 //! 5). It is deliberately shaped to accept and reject exactly what upstream

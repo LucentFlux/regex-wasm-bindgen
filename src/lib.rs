@@ -13,7 +13,7 @@ of KiB to a `.wasm`, and the browser already ships a regex engine.
 
 ```toml
 [dependencies]
-regex = { package = "regex-wasm-bindgen", version = "1.11" }
+regex = { package = "regex-wasm-bindgen", version = "1.13" }
 ```
 
 # What differs on the web
@@ -42,7 +42,7 @@ compile_error!(
      The `js` feature enables the JavaScript-backed regex engine, which is the only \
      backend available on this target. Enable it with:\n\
      \n\
-         regex = { package = \"regex-wasm-bindgen\", version = \"1.11\", features = [\"js\"] }\n\
+         regex = { package = \"regex-wasm-bindgen\", version = \"1.13\", features = [\"js\"] }\n\
      \n\
      If you are targeting a non-browser wasm embedder, prefer wasm32-wasip1 or \
      wasm32-wasip2, where this crate uses the real `regex` crate."

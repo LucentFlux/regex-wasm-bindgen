@@ -164,7 +164,7 @@ pub const SUPPORTED: &[(&str, &[Row])] = &[
 ];
 
 /// The complete list of constructs the web backend rejects. Everything else in
-/// the `regex 1.11` grammar translates.
+/// the `regex 1.13` grammar translates.
 pub const REJECTIONS: &[Rejection] = &[
     Rejection {
         example: "(?i:é)x",

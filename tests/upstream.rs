@@ -2,7 +2,7 @@
 //! backend this target has.
 //!
 //! `tests/upstream/testdata/` is a verbatim copy of `testdata/` from the
-//! `regex` 1.11.3 release -- exactly the files upstream's `tests/lib.rs`
+//! `regex` 1.13.2 release -- exactly the files upstream's `tests/lib.rs`
 //! loads -- and the two `default` runs below are ports of upstream's
 //! `tests/suite_string.rs` and `tests/suite_string_set.rs`, pointed at this
 //! crate instead of `regex`. Like the conformance corpus, the suite runs as
