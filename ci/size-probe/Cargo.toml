@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 
 [features]
 default = ["web"]
-web = ["dep:regex-wasm-bindgen", "dep:wasm-bindgen"]
+web = ["dep:regex-wasm-bindgen"]
 upstream = ["dep:regex"]
 baseline = []
 bench = []
@@ -20,10 +20,6 @@ bench = []
 [dependencies]
 regex-wasm-bindgen = { path = "../..", optional = true }
 regex = { version = "~1.13", optional = true }
-# Unused by the probe: here only to pin the version. The lockfile is not
-# committed, and `wasm-bindgen` refuses a `.wasm` built against any other version
-# than its own, so this must match `wasm-bindgen-cli@` in .github/workflows/.
-wasm-bindgen = { version = "=0.2.126", optional = true }
 
 [profile.release]
 opt-level = "z"
