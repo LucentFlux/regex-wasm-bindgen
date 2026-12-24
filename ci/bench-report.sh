@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds `ci/size-probe` against this crate's web backend and against upstream
 # `regex` -- the same program the size report measures -- and times both under
-# Node. Speed is the accepted cost of the size win (README, "What differs on
-# the web"); this measures the cost on every PR instead of leaving it folklore.
+# Node. Speed is the accepted cost of the size win (README "Speed"); this
+# measures the cost on every PR instead of leaving it folklore.
 #
 # Writes a table to $GITHUB_STEP_SUMMARY when running in Actions, stdout
 # otherwise. Advisory: the numbers inform review, nothing here gates on them.
