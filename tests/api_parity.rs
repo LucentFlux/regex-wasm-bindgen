@@ -1,9 +1,9 @@
 use std::borrow::Cow;
 
 use regex_wasm_bindgen::{
-    escape, CaptureLocations, CaptureMatches, CaptureNames, Captures, Error, Match, Matches,
-    NoExpand, Regex, RegexBuilder, RegexSet, RegexSetBuilder, Replacer, ReplacerRef, SetMatches,
-    SetMatchesIntoIter, SetMatchesIter, Split, SplitN, SubCaptureMatches,
+    escape, regex, CaptureLocations, CaptureMatches, CaptureNames, Captures, Error, Locations,
+    Match, Matches, NoExpand, Regex, RegexBuilder, RegexSet, RegexSetBuilder, Replacer,
+    ReplacerRef, SetMatches, SetMatchesIntoIter, SetMatchesIter, Split, SplitN, SubCaptureMatches,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -27,6 +27,10 @@ fn trait_impls() {
 
     let re: Regex = "a+".parse().unwrap();
     assert_eq!(format!("{}", re), "a+");
+    let re: Regex = Regex::try_from("a+").unwrap();
+    assert_eq!(re.as_str(), "a+");
+    let re: Regex = String::from("a+").try_into().unwrap();
+    assert_eq!(re.as_str(), "a+");
     // Avoid the `invalid_regex` lint on an intentionally malformed pattern.
     let bad = String::from("(");
     let err: Error = Regex::new(&bad).unwrap_err();
@@ -35,6 +39,8 @@ fn trait_impls() {
     {
         let _: &dyn std::error::Error = &err;
     }
+    assert_eq!(Regex::try_from(bad.as_str()).unwrap_err(), err);
+    assert_eq!(Regex::try_from(bad).unwrap_err(), err);
     assert!(!format!("{}", err).is_empty());
     assert!(!format!("{:?}", err).is_empty());
 }
@@ -203,6 +209,212 @@ fn set_surface() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
 fn free_functions() {
     assert_eq!(escape("a.b"), r"a\.b");
+}
+
+// Attributes are `tt`s because `wasm_bindgen_test` can't see `should_panic` inside a `meta` fragment.
+macro_rules! parity_tests {
+    ($($(#[$($attr:tt)*])* fn $name:ident() $body:block)*) => {$(
+        #[cfg_attr(not(target_arch = "wasm32"), test)]
+        #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+        $(#[$($attr)*])*
+        fn $name() $body
+    )*};
+}
+
+fn digits() -> &'static Regex {
+    regex!(r"\d+")
+}
+
+parity_tests! {
+    fn regex_macro() {
+        // Two in one scope: each expansion's `static` has to be its own.
+        let word: &'static Regex = regex!(r"[a-z]+");
+        let number: &'static Regex = regex!(r"[0-9]+");
+        assert_eq!(word.find("12 ab").unwrap().range(), 3..5);
+        assert_eq!(number.find("12 ab").unwrap().range(), 0..2);
+        assert!(regex_wasm_bindgen::regex!("(?i)A").is_match("a"));
+
+        assert!(std::ptr::eq(digits(), digits()));
+        assert_eq!(digits().as_str(), r"\d+");
+    }
+
+    // Upstream documents this panic on first *search*, but it actually happens on evaluation.
+    #[should_panic(expected = "invalid regex pattern")]
+    #[allow(clippy::invalid_regex)]
+    fn regex_macro_invalid_pattern_panics_when_evaluated() {
+        let _ = regex!("invalid -> (");
+    }
+
+    fn get_match_outlives_its_captures() {
+        let haystack = String::from("éa 12");
+        let m: Match<'_> = {
+            let caps = regex!(r"(\d)(\d)?").captures(&haystack).unwrap();
+            assert_eq!(caps.get_match(), caps.get(0).unwrap());
+            caps.get_match()
+        };
+        assert_eq!((m.range(), m.as_str()), (4..6, "12"));
+    }
+
+    fn debug_output() {
+        assert_eq!(format!("{:?}", Regex::new("a+").unwrap()), r#"Regex("a+")"#);
+        assert_eq!(format!("{:?}", Regex::new(r#"\d""#).unwrap()), r#"Regex("\\d\"")"#);
+        assert_eq!(format!("{:#?}", Regex::new("a+").unwrap()), "Regex(\n    \"a+\",\n)");
+
+        let re = Regex::new(r"(?<w>\w+)\s(\d)(x)?").unwrap();
+        let caps = re.captures("ab 1").unwrap();
+        assert_eq!(
+            format!("{:?}", caps),
+            r#"Captures({0: 0..4/"ab 1", 1/"w": 0..2/"ab", 2: 3..4/"1", 3: None})"#
+        );
+        assert_eq!(
+            format!("{:#?}", caps),
+            "Captures(\n    {\n        0: 0..4/\"ab 1\",\n        1/\"w\": 0..2/\"ab\",\n        \
+             2: 3..4/\"1\",\n        3: None,\n    },\n)"
+        );
+    }
+
+    fn hidden_aliases() {
+        let re = Regex::new(r"(a)(b)?").unwrap();
+        let mut locs: Locations = re.locations();
+        assert_eq!(locs.len(), 3);
+        let m = re.read_captures_at(&mut locs, "a ab", 1).unwrap();
+        assert_eq!(m.range(), 2..4);
+        assert_eq!((locs.pos(1), locs.pos(2)), (Some((2, 3)), Some((3, 4))));
+        assert_eq!(locs.pos(3), None);
+        assert!(re.read_captures_at(&mut locs, "a ab", 4).is_none());
+        assert_eq!((locs.pos(0), locs.pos(1)), (None, None));
+
+        let set = RegexSet::new(["a", "b", "c"]).unwrap();
+        let mut seen = [false, false, true];
+        assert!(set.matches_read_at(&mut seen, "ab", 1));
+        assert_eq!(seen, [false, true, true]);
+        assert!(set.read_matches_at(&mut seen, "ab", 0));
+        assert_eq!(seen, [true, true, true]);
+        assert!(!set.read_matches_at(&mut seen, "ab", 2));
+        assert_eq!(seen, [true, true, true]);
+    }
+
+    fn set_searches_from_an_offset() {
+        let set = RegexSet::new([r"^a", r"\bb", r"b", r"$"]).unwrap();
+        let which = |start| set.matches_at("ab", start).into_iter().collect::<Vec<_>>();
+        assert_eq!(which(0), [0, 2, 3]);
+        assert_eq!(which(1), [2, 3]);
+        assert_eq!(which(2), [3]);
+
+        let set = RegexSet::new(["^a", "b"]).unwrap();
+        assert!(set.is_match_at("ab", 0));
+        assert!(set.is_match_at("ab", 1));
+        assert!(!set.is_match_at("ab", 2));
+
+        assert!(set.matches("ab").matched_all());
+        let some = set.matches_at("ab", 1);
+        assert!(some.matched_any() && !some.matched_all());
+        let none = set.matches_at("ab", 2);
+        assert!(!none.matched_any() && !none.matched_all());
+        let empty = RegexSet::empty().matches("ab");
+        assert!(!empty.matched_any() && empty.matched_all());
+    }
+
+    fn set_iterators_from_both_ends() {
+        fn check(mut it: impl DoubleEndedIterator<Item = usize>) {
+            assert_eq!(it.size_hint(), (6, Some(6)));
+            assert_eq!(it.next(), Some(1));
+            assert_eq!(it.size_hint(), (4, Some(4)));
+            assert_eq!(it.next_back(), Some(4));
+            assert_eq!(it.size_hint(), (2, Some(2)));
+            assert_eq!(it.next_back(), Some(2));
+            assert_eq!(it.size_hint(), (0, Some(0)));
+            assert_eq!((it.next(), it.next_back()), (None, None));
+        }
+        let set = RegexSet::new(["x", "a", "b", "x", "c", "x"]).unwrap();
+        let matches = set.matches("abc");
+        check(matches.iter());
+        check((&matches).into_iter());
+        assert_eq!(matches.iter().rev().collect::<Vec<_>>(), [4, 2, 1]);
+        assert_eq!(matches.clone().into_iter().rev().collect::<Vec<_>>(), [4, 2, 1]);
+        check(matches.into_iter());
+
+        let set = RegexSet::new(["a", "b", "c"]).unwrap();
+        assert_eq!(set.matches("").iter().size_hint(), (3, Some(3)));
+        assert_eq!(set.matches("").into_iter().size_hint(), (3, Some(3)));
+    }
+
+    fn start_inside_a_character() {
+        let re = Regex::new("b").unwrap();
+        assert_eq!(re.find_at("éb", 1).unwrap().range(), 2..3);
+        assert_eq!(re.captures_at("éb", 1).unwrap().get_match().range(), 2..3);
+        let set = RegexSet::new(["b", "é"]).unwrap();
+        assert!(set.is_match_at("éb", 1));
+        assert_eq!(set.matches_at("éb", 1).iter().collect::<Vec<_>>(), [0]);
+
+        let patterns = [
+            "", "b", ".", "é", "😀", r"\b", r"\B", "^", "$", r"\w*", r"(\w)|(.)", "[^a]",
+        ];
+        let set = RegexSet::new(patterns).unwrap();
+        for haystack in ["aé😀b", "é", "😀😀", "éé b", ""] {
+            for start in 0..=haystack.len() {
+                let boundary = (start..).find(|&i| haystack.is_char_boundary(i)).unwrap();
+                let ctx = format!("{:?} at {} vs {}", haystack, start, boundary);
+                for pattern in patterns {
+                    let re = Regex::new(pattern).unwrap();
+                    let found = re.find_at(haystack, start);
+                    assert_eq!(found, re.find_at(haystack, boundary), "{} {}", pattern, ctx);
+                    assert!(found.map_or(true, |m| m.start() >= boundary), "{} {}", pattern, ctx);
+                    assert_eq!(found.is_some(), re.is_match_at(haystack, start));
+                    assert_eq!(
+                        format!("{:?}", re.captures_at(haystack, start)),
+                        format!("{:?}", re.captures_at(haystack, boundary)),
+                        "{} {}", pattern, ctx
+                    );
+                }
+                assert_eq!(
+                    set.matches_at(haystack, start).iter().collect::<Vec<_>>(),
+                    set.matches_at(haystack, boundary).iter().collect::<Vec<_>>(),
+                    "{}", ctx
+                );
+            }
+        }
+    }
+
+    fn start_one_past_the_end_finds_nothing() {
+        let re = Regex::new("").unwrap();
+        let set = RegexSet::new(["", "$"]).unwrap();
+        for haystack in ["", "é"] {
+            let end = haystack.len();
+            assert_eq!(re.find_at(haystack, end).unwrap().range(), end..end);
+            assert!(set.matches_at(haystack, end).matched_all());
+
+            assert!(re.find_at(haystack, end + 1).is_none());
+            assert!(re.captures_at(haystack, end + 1).is_none());
+            assert!(!re.is_match_at(haystack, end + 1));
+            assert!(!set.is_match_at(haystack, end + 1));
+            assert!(!set.matches_at(haystack, end + 1).matched_any());
+        }
+    }
+
+    #[should_panic]
+    fn find_start_out_of_range_panics() {
+        Regex::new("").unwrap().find_at("ab", 4);
+    }
+
+    #[should_panic]
+    fn set_is_match_start_out_of_range_panics() {
+        RegexSet::empty().is_match_at("ab", 4);
+    }
+
+    #[should_panic]
+    fn set_matches_start_out_of_range_panics() {
+        RegexSet::empty().matches_at("ab", 4);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn bytes_surface() {
+    use regex_wasm_bindgen::bytes;
+    let re: &'static bytes::Regex = bytes::regex!(r"(?-u)\xFF(a)");
+    let caps = re.captures(b"\xFFa").unwrap();
+    assert_eq!(caps.get_match().range(), 0..2);
 }
 
 fn _replacer_bound<R: Replacer>(re: &Regex, haystack: &str, rep: R) -> String {

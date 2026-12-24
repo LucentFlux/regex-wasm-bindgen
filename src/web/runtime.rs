@@ -214,12 +214,24 @@ impl<'h> Searcher<'h> {
     }
 }
 
+// `len + 1` is allowed, as upstream: it is where stepping over an empty match at the end lands.
+// Call before `with_regexp`: web panics abort without releasing the registry's borrow.
+pub fn check_start(haystack: &str, start: usize) {
+    assert!(
+        start <= haystack.len() + 1,
+        "search start is out of range for the haystack"
+    );
+}
+
 pub fn search_at(
     re: &CheckedRegExp,
     haystack: &str,
     start: usize,
     ngroups: usize,
 ) -> Option<Spans> {
+    if start > haystack.len() {
+        return None;
+    }
     let text = JsString::from(haystack);
     let len_utf16 = text.length() as usize;
     let mut map = OffsetMap::new(haystack);

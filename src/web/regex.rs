@@ -40,6 +40,7 @@ impl Regex {
     }
 
     fn search(&self, haystack: &str, start: usize, groups: usize) -> Option<Spans> {
+        runtime::check_start(haystack, start);
         runtime::with_regexp(&self.shared, |re| {
             runtime::search_at(re, haystack, start, groups)
         })
@@ -143,6 +144,16 @@ impl Regex {
         Some(Match::new(haystack, s, e))
     }
 
+    #[doc(hidden)]
+    pub fn read_captures_at<'h>(
+        &self,
+        locs: &mut CaptureLocations,
+        haystack: &'h str,
+        start: usize,
+    ) -> Option<Match<'h>> {
+        self.captures_read_at(locs, haystack, start)
+    }
+
     pub fn shortest_match(&self, haystack: &str) -> Option<usize> {
         self.shortest_match_at(haystack, 0)
     }
@@ -231,11 +242,16 @@ impl Regex {
             spans: alloc::vec![None; self.ngroups()],
         }
     }
+
+    #[doc(hidden)]
+    pub fn locations(&self) -> CaptureLocations {
+        self.capture_locations()
+    }
 }
 
 impl fmt::Debug for Regex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, f)
+        f.debug_tuple("Regex").field(&self.as_str()).finish()
     }
 }
 
@@ -250,6 +266,22 @@ impl FromStr for Regex {
 
     fn from_str(s: &str) -> Result<Regex, Error> {
         Regex::new(s)
+    }
+}
+
+impl TryFrom<&str> for Regex {
+    type Error = Error;
+
+    fn try_from(s: &str) -> Result<Regex, Error> {
+        Regex::new(s)
+    }
+}
+
+impl TryFrom<String> for Regex {
+    type Error = Error;
+
+    fn try_from(s: String) -> Result<Regex, Error> {
+        Regex::new(&s)
     }
 }
 
@@ -331,6 +363,10 @@ impl<'h> Captures<'h> {
             .map(|(s, e)| Match::new(self.haystack, s, e))
     }
 
+    pub fn get_match(&self) -> Match<'h> {
+        self.get(0).expect("group 0 always participates")
+    }
+
     pub fn name(&self, name: &str) -> Option<Match<'h>> {
         let i = self.shared.groups.index_of_name(name)?;
         self.get(i)
@@ -386,15 +422,44 @@ impl<'h> Captures<'h> {
 
 impl fmt::Debug for Captures<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut list = f.debug_list();
-        for (i, name) in self.shared.groups.names.iter().enumerate() {
-            let span = self.get(i).map(|m| (m.start(), m.end(), m.as_str()));
-            match name {
-                Some(name) => list.entry(&(name, span)),
-                None => list.entry(&(i, span)),
+        f.debug_tuple("Captures").field(&DebugMap(self)).finish()
+    }
+}
+
+struct DebugMap<'c, 'h>(&'c Captures<'h>);
+
+impl fmt::Debug for DebugMap<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = f.debug_map();
+        for (i, name) in self.0.shared.groups.names.iter().enumerate() {
+            let key = DebugKey(i, name.as_deref());
+            match self.0.get(i) {
+                Some(m) => map.entry(&key, &DebugValue(m)),
+                None => map.entry(&key, &None::<()>),
             };
         }
-        list.finish()
+        map.finish()
+    }
+}
+
+struct DebugKey<'c>(usize, Option<&'c str>);
+
+impl fmt::Debug for DebugKey<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)?;
+        match self.1 {
+            Some(name) => write!(f, "/{:?}", name),
+            None => Ok(()),
+        }
+    }
+}
+
+struct DebugValue<'h>(Match<'h>);
+
+impl fmt::Debug for DebugValue<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let m = &self.0;
+        write!(f, "{}..{}/{:?}", m.start(), m.end(), m.as_str())
     }
 }
 
@@ -418,6 +483,9 @@ impl<'h> Index<&str> for Captures<'h> {
     }
 }
 
+#[doc(hidden)]
+pub type Locations = CaptureLocations;
+
 #[derive(Clone, Debug)]
 pub struct CaptureLocations {
     spans: Spans,
@@ -426,6 +494,11 @@ pub struct CaptureLocations {
 impl CaptureLocations {
     pub fn get(&self, i: usize) -> Option<(usize, usize)> {
         self.spans.get(i).copied().flatten()
+    }
+
+    #[doc(hidden)]
+    pub fn pos(&self, i: usize) -> Option<(usize, usize)> {
+        self.get(i)
     }
 
     pub fn len(&self) -> usize {
