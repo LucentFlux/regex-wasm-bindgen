@@ -263,13 +263,34 @@ impl<'h> Searcher<'h> {
     }
 }
 
+/// Panics if `start` is out of range for `haystack`.
+///
+/// The bound is upstream's, which is one *past* the end: `len + 1` is what a
+/// caller stepping over an empty match at the end of the haystack arrives at,
+/// and it means "no more matches" rather than a bug.
+///
+/// Call this *before* `with_regexp`. Web builds abort on panic, so nothing
+/// would release the registry's borrow, and a caller that catches the trap on
+/// the JS side would find every later search panicking too.
+pub fn check_start(haystack: &str, start: usize) {
+    assert!(
+        start <= haystack.len() + 1,
+        "search start is out of range for the haystack"
+    );
+}
+
 /// A single search starting at a UTF-8 byte offset.
+///
+/// A `start` inside a character behaves as the next boundary would.
 pub fn search_at(
     re: &CheckedRegExp,
     haystack: &str,
     start: usize,
     ngroups: usize,
 ) -> Option<Spans> {
+    if start > haystack.len() {
+        return None;
+    }
     let text = JsString::from(haystack);
     let len_utf16 = text.length() as usize;
     let mut map = OffsetMap::new(haystack);

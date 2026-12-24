@@ -92,14 +92,10 @@ impl<'h> OffsetMap<'h> {
 
     /// Converts a UTF-8 byte offset into a UTF-16 code-unit index.
     ///
-    /// Panics if `utf8` is not a character boundary, matching the slice-index
-    /// panic a caller would get from upstream's `*_at` methods.
+    /// An offset inside a character rounds up to the next boundary. That is
+    /// what upstream's `*_at` methods amount to: they accept such a start, but
+    /// never report a match that begins inside a character.
     pub fn to_utf16(&mut self, utf8: usize) -> usize {
-        assert!(
-            self.haystack.is_char_boundary(utf8),
-            "byte offset {} is not a character boundary",
-            utf8
-        );
         self.advance_to_utf8(utf8);
         self.utf16
     }
@@ -154,6 +150,25 @@ mod tests {
         assert_eq!(m.to_utf16(3), 2);
         assert_eq!(m.to_utf16(7), 4);
         assert_eq!(m.to_utf16(8), 5);
+    }
+
+    #[test]
+    fn mid_character_offsets_round_up() {
+        let h = "aé😀b";
+        // Byte offset -> UTF-16 index of the first boundary at or after it.
+        let expected = [0, 1, 2, 2, 4, 4, 4, 4, 5];
+        for (utf8, &utf16) in expected.iter().enumerate() {
+            assert_eq!(OffsetMap::new(h).to_utf16(utf8), utf16, "byte {}", utf8);
+        }
+        // The same answers from one cursor, which rounding leaves *past* the
+        // offset asked for, in both directions.
+        let mut m = OffsetMap::new(h);
+        for (utf8, &utf16) in expected.iter().enumerate() {
+            assert_eq!(m.to_utf16(utf8), utf16, "byte {}", utf8);
+        }
+        for (utf8, &utf16) in expected.iter().enumerate().rev() {
+            assert_eq!(m.to_utf16(utf8), utf16, "byte {}", utf8);
+        }
     }
 
     #[test]

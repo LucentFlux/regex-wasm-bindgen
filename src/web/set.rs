@@ -8,10 +8,14 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::iter::Enumerate;
+use core::ops::Range;
+use core::slice;
 
 use crate::syntax::{Flags, Options};
 use crate::web::error::Error;
 use crate::web::regex::{Regex, RegexBuilder};
+use crate::web::runtime::check_start;
 
 /// A set of regexes, matched against a haystack in one call.
 #[derive(Clone)]
@@ -40,20 +44,52 @@ impl RegexSet {
 
     /// True if any pattern in the set matches.
     pub fn is_match(&self, haystack: &str) -> bool {
-        self.regexes.iter().any(|re| re.is_match(haystack))
+        self.is_match_at(haystack, 0)
+    }
+
+    /// Like `is_match`, but starts the search at the given byte offset, with
+    /// the same treatment of context as [`Regex::is_match_at`].
+    pub fn is_match_at(&self, haystack: &str, start: usize) -> bool {
+        // Checked here too because an empty set never reaches a search.
+        check_start(haystack, start);
+        self.regexes
+            .iter()
+            .any(|re| re.is_match_at(haystack, start))
     }
 
     /// Which patterns in the set match.
     pub fn matches(&self, haystack: &str) -> SetMatches {
-        let matched: Vec<bool> = self
-            .regexes
-            .iter()
-            .map(|re| re.is_match(haystack))
-            .collect();
+        self.matches_at(haystack, 0)
+    }
+
+    /// Like `matches`, but starts the search at the given byte offset, with the
+    /// same treatment of context as [`Regex::is_match_at`].
+    pub fn matches_at(&self, haystack: &str, start: usize) -> SetMatches {
+        let mut matched = alloc::vec![false; self.len()];
         SetMatches {
-            matched_any: matched.iter().any(|&b| b),
+            matched_any: self.matches_read_at(&mut matched, haystack, start),
             matched,
         }
+    }
+
+    /// Sets `matches[i]` for every pattern `i` that matches, and leaves the
+    /// other entries as the caller had them. Returns whether any matched.
+    #[doc(hidden)]
+    pub fn matches_read_at(&self, matches: &mut [bool], haystack: &str, start: usize) -> bool {
+        check_start(haystack, start);
+        let mut any = false;
+        for (i, re) in self.regexes.iter().enumerate() {
+            if re.is_match_at(haystack, start) {
+                matches[i] = true;
+                any = true;
+            }
+        }
+        any
+    }
+
+    #[doc(hidden)]
+    pub fn read_matches_at(&self, matches: &mut [bool], haystack: &str, start: usize) -> bool {
+        self.matches_read_at(matches, haystack, start)
     }
 
     /// The number of patterns in the set.
@@ -97,6 +133,11 @@ impl SetMatches {
         self.matched_any
     }
 
+    /// True if every pattern matched, which an empty set's trivially did.
+    pub fn matched_all(&self) -> bool {
+        self.matched.iter().all(|&b| b)
+    }
+
     /// True if the pattern at `index` matched.
     ///
     /// # Panics
@@ -120,8 +161,7 @@ impl SetMatches {
     /// The indices of the patterns that matched.
     pub fn iter(&self) -> SetMatchesIter<'_> {
         SetMatchesIter {
-            matched: &self.matched,
-            at: 0,
+            it: self.matched.iter().enumerate(),
         }
     }
 }
@@ -132,8 +172,8 @@ impl IntoIterator for SetMatches {
 
     fn into_iter(self) -> SetMatchesIntoIter {
         SetMatchesIntoIter {
+            it: 0..self.matched.len(),
             matched: self.matched,
-            at: 0,
         }
     }
 }
@@ -151,21 +191,25 @@ impl<'a> IntoIterator for &'a SetMatches {
 #[derive(Clone, Debug)]
 pub struct SetMatchesIntoIter {
     matched: Vec<bool>,
-    at: usize,
+    it: Range<usize>,
 }
 
 impl Iterator for SetMatchesIntoIter {
     type Item = usize;
 
     fn next(&mut self) -> Option<usize> {
-        while self.at < self.matched.len() {
-            let i = self.at;
-            self.at += 1;
-            if self.matched[i] {
-                return Some(i);
-            }
-        }
-        None
+        self.it.by_ref().find(|&i| self.matched[i])
+    }
+
+    // Counts the patterns left to look at, matched or not, as upstream does.
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.it.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for SetMatchesIntoIter {
+    fn next_back(&mut self) -> Option<usize> {
+        self.it.by_ref().rfind(|&i| self.matched[i])
     }
 }
 
@@ -174,22 +218,25 @@ impl core::iter::FusedIterator for SetMatchesIntoIter {}
 /// A borrowing iterator over the indices that matched.
 #[derive(Clone, Debug)]
 pub struct SetMatchesIter<'a> {
-    matched: &'a [bool],
-    at: usize,
+    it: Enumerate<slice::Iter<'a, bool>>,
 }
 
 impl Iterator for SetMatchesIter<'_> {
     type Item = usize;
 
     fn next(&mut self) -> Option<usize> {
-        while self.at < self.matched.len() {
-            let i = self.at;
-            self.at += 1;
-            if self.matched[i] {
-                return Some(i);
-            }
-        }
-        None
+        self.it.find(|&(_, &yes)| yes).map(|(i, _)| i)
+    }
+
+    // Counts the patterns left to look at, matched or not, as upstream does.
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.it.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for SetMatchesIter<'_> {
+    fn next_back(&mut self) -> Option<usize> {
+        self.it.rfind(|&(_, &yes)| yes).map(|(i, _)| i)
     }
 }
 

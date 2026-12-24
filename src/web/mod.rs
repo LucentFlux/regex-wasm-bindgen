@@ -5,6 +5,9 @@
 //! lives outside it so the host test layers can exercise the real code
 //! (DESIGN.md 4).
 
+#[macro_use]
+mod macros;
+
 mod bindings;
 mod error;
 mod regex;
@@ -14,6 +17,9 @@ mod set;
 
 pub use crate::escape::escape;
 pub use crate::web::error::Error;
+pub use crate::web::macros::__private;
+#[doc(hidden)]
+pub use crate::web::regex::Locations;
 pub use crate::web::regex::{
     CaptureLocations, CaptureMatches, CaptureNames, Captures, Match, Matches, Regex, RegexBuilder,
     Split, SplitN, SubCaptureMatches,
