@@ -9,14 +9,6 @@ cp "$here/../Cargo.lock" Cargo.lock
 
 TARGET=wasm32-unknown-unknown
 BUDGET_KIB=50
-# Raised once, from 83, and only once: the nullable-repetition rewrite
-# (`emit::fill`) costs ~9 KiB -- the piece split, the `{n,m}` unroll and the
-# shadow-group bookkeeping -- and buys 89 entries off the vendored suite's skip
-# list, which is the parity metric this project is actually built around. There
-# was no headroom to absorb it: the crate measured 84,297 B against an 83 KiB
-# ceiling, and 92,169 B with the rewrite on the same toolchain.
-#
-# This is a ratchet, not a budget: it exists to be lowered.
 CEILING_KIB=92
 
 FORBIDDEN_SYMBOLS=(4core3fmt5write "core::fmt::write")

@@ -250,11 +250,6 @@ impl<'p> Parser<'p> {
         Ok(())
     }
 
-    /// `?` after a quantifier makes it lazy; `(?U)` swaps the default.
-    ///
-    /// Upstream is asymmetric about `(?x)` whitespace here, and the difference
-    /// is observable: `a{2} ?` is a lazy `a{2}`, but `a+ ?` is an optional
-    /// `a+`. Only the counted form skips space before the `?`.
     fn parse_greedy(&mut self, flags: &Flags, skip_space: bool) -> bool {
         if skip_space {
             self.skip_space(flags);

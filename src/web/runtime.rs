@@ -115,10 +115,6 @@ fn exec_at(
         let mut raw: Vec<Option<(usize, usize)>> = Vec::with_capacity(ngroups);
         let mut points: Vec<usize> = Vec::with_capacity(ngroups * 2);
         for g in 0..ngroups {
-            // A Rust group can be spelled as several JS groups when the
-            // nullable-repetition fill duplicated the body it sits in. At most
-            // one of them is the one upstream would have reported, and the
-            // candidates are in the order that decides which (`GroupMap`).
             let pair = groups
                 .candidates(g)
                 .iter()

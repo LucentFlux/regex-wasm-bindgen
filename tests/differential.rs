@@ -1,9 +1,3 @@
-//! One consequence of the nullable-repetition rewrite shows up here: it emits
-//! shapes like `(?:X+)+`, which a backtracking engine can spend forever on. The
-//! shim runs under a deadline and a batch that blows it is halved until the
-//! offending case is isolated, which is then reported rather than compared --
-//! see `JsOutcome::Timeout`.
-
 #[path = "support/mod.rs"]
 mod support;
 
@@ -20,7 +14,6 @@ use support::{js_case, resolve_groups, run_js, JsOutcome, Spans};
 
 const BATCH: usize = 512;
 
-/// Dense cases per full-grammar case.
 const DENSE_FACTOR: usize = 4;
 
 fn main() {
@@ -46,7 +39,6 @@ fn main() {
     run_factor_pairs(&mut report);
     run_generated(seed, cases, Generator::new, &mut report);
     if report.failures.is_empty() {
-        // Dense cases are cheap and the bugs they are after are rare.
         run_generated(seed, cases * DENSE_FACTOR, Generator::dense, &mut report);
     }
     report.finish(seed);
@@ -56,19 +48,12 @@ fn main() {
 struct Report {
     compared: usize,
     rejected: Vec<(String, usize)>,
-    /// Patterns the host engine did not finish inside the shim's deadline.
-    /// Not failures: the emitted program is a backtracking one and the web
-    /// backend has never promised linear time (README "Caveats"). Listed
-    /// so the shapes the rewrite produces stay visible.
     timeouts: Vec<String>,
-    /// Patterns where upstream's own optimiser changed the answer and the web
-    /// backend has the textbook one -- see [`without_prefix_factoring`].
     factored: Vec<String>,
     failures: Vec<String>,
 }
 
 impl Report {
-    /// Folds in the report of a later batch.
     fn merge(&mut self, other: Report) {
         self.compared += other.compared;
         for (key, n) in other.rejected {
@@ -251,9 +236,6 @@ fn run_fixed_corpus(report: &mut Report) {
         "(?U)a+?",
         "(?x) a  b # comment\n c",
         "(?x)[a b]",
-        // Upstream skips `(?x)` whitespace before a counted quantifier's lazy
-        // `?` and not before an uncounted one's, so `a+ ?` is an optional `a+`
-        // while `a{2} ?` is a lazy `a{2}`.
         "(?x)a+ ?",
         "(?x)a* ?",
         "(?x)a? ?",
@@ -275,9 +257,6 @@ fn run_fixed_corpus(report: &mut Report) {
         "((a)(b(c)))",
         "(a|b)+",
         "(?:a|b)*c",
-        // nullable repetition bodies, which are rewritten rather than
-        // quantified (`emit::fill`). Every shape the vendored upstream suite
-        // exercises, plus the neighbours that shape borders on.
         "(a*)*",
         "(a*)+",
         "(a*)*?",
@@ -341,8 +320,6 @@ fn run_fixed_corpus(report: &mut Report) {
         "((a*)(b*))*",
         "(?:a{0,2})*",
         "(?:a{0,2}){0,2}",
-        // The two shapes `emit::check_tail` refuses, and their nearest
-        // neighbours: seeds 777 and 999983 found each of them as a mismatch.
         "(?:a*b*?)*",
         "(?:a*b*)*?",
         "(?:b*?a{0,3})*",
@@ -383,8 +360,6 @@ fn run_fixed_corpus(report: &mut Report) {
             cases.push((p.to_string(), opts.clone(), h.to_string()));
         }
     }
-    // Bodies `emit::distribute` refuses to split. Each of these mismatched on
-    // its haystack when it was split anyway.
     for (p, h) in [
         ("(?:(?:ab)*a*)*", "abab"),
         ("(?:a*(?:ab)*)*", "aab"),
@@ -410,12 +385,6 @@ fn run_fixed_corpus(report: &mut Report) {
     compare_all(&cases, report);
 }
 
-/// Every ordered pair of small nullable factors under an unbounded and a counted
-/// repetition, against every short string over their alphabet.
-///
-/// Exhaustive where the generator is random: the order in which two adjacent
-/// factors give characters back is exactly what splitting a nullable body can
-/// get wrong (`emit::distribute`), and this is the smallest space that shows it.
 fn run_factor_pairs(report: &mut Report) {
     const FACTORS: &[&str] = &[
         "a*",
@@ -454,8 +423,6 @@ fn run_factor_pairs(report: &mut Report) {
 }
 
 fn run_generated(seed: u64, count: usize, make: fn(Rng) -> Generator, report: &mut Report) {
-    // Enough for every thread to have a batch, few enough to stop soon after a
-    // failure.
     let window = BATCH * threads();
     let mut rng = Rng::new(seed);
     let mut pending = Vec::with_capacity(window);
@@ -480,8 +447,6 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
-/// Compares every case, in batches spread over the available cores. Reports are
-/// merged in case order, so the output does not depend on scheduling.
 fn compare_all(cases: &[Case], report: &mut Report) {
     let batches: Vec<&[Case]> = cases.chunks(BATCH).collect();
     for group in batches.chunks(threads()) {
@@ -504,8 +469,6 @@ fn compare_all(cases: &[Case], report: &mut Report) {
 fn compare_batch(cases: &[Case]) -> Report {
     let mut report = Report::default();
     let mut js_cases = Vec::new();
-    // The third element is the Rust-group -> JS-group map: the shim reports
-    // every JS group, and a rewrite can spell one Rust group as several.
     let mut live: Vec<(&Case, Regex, GroupMap)> = Vec::new();
 
     for case in cases {
@@ -577,18 +540,6 @@ fn compare_batch(cases: &[Case]) -> Report {
     report
 }
 
-/// The upstream regex for `case` with its common-prefix factoring defeated.
-///
-/// `regex-syntax` rewrites `Xp|Xq` to `X(?:p|q)` whenever every branch starts
-/// with the same `X`. When `X` can match in more than one way that changes
-/// leftmost-first preference: upstream finds `0..4` for `b*b|b*.*` in "bbba",
-/// where trying the first branch first gives `0..3`. (It is the inverse of the
-/// split `emit::distribute` has to refuse, and wrong for the same reason.)
-///
-/// Starting every later branch with an assertion that always holds leaves the
-/// meaning alone and the branches without a common prefix. Only consulted after
-/// a mismatch, so a case is excused only when the web backend agrees with the
-/// unfactored pattern exactly. `None` when a `|` might not be an alternation.
 fn without_prefix_factoring(case: &Case) -> Option<Regex> {
     let (pattern, opts, _) = case;
     if !pattern.contains('|') || pattern.contains(['[', '#']) || pattern.contains("\\|") {
@@ -612,8 +563,6 @@ fn build_upstream(pattern: &str, opts: &Options) -> Result<Regex, regex_wasm_bin
         .build()
 }
 
-/// `Ok(None)` means the case was compared and agreed, `Ok(Some(_))` that it
-/// mismatched, and `Err(_)` that it could not be compared at all.
 fn compare_one(
     case: &Case,
     re: &Regex,
@@ -628,7 +577,6 @@ fn compare_one(
                 &format!("the host engine rejected the emitted program: {}", msg),
             )))
         }
-        // Documented, not a mismatch: see `JsOutcome::Timeout`.
         JsOutcome::Timeout => return Err(case.0.clone()),
         JsOutcome::Ok {
             is_match, matches, ..

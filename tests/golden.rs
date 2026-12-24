@@ -131,9 +131,6 @@ fn render() -> String {
                 let _ = writeln!(out, "source:  {}", p.source);
                 let _ = writeln!(out, "flags:   {}", p.flags);
                 let _ = writeln!(out, "groups:  {:?}", p.groups.names);
-                // Only when a rewrite made it interesting: the mapping is the
-                // identity for every pattern that is transcribed rather than
-                // restructured.
                 let js: Vec<Vec<u32>> = (0..p.groups.len())
                     .map(|k| p.groups.candidates(k).to_vec())
                     .collect();
@@ -264,10 +261,10 @@ fn near_misses_are_accepted() {
         "(?:a?)??",
         r"\z?",
         r"\p{Alphabetic}",
-        "(?:(?:a|b)?c*)*",    // splits after a fixed-width factor
-        "(?:(?:ab[cd])?a?)*", // ...wider than one character
-        "(?:a?b{2}|a{3})*",   // non-nullable, so never split
-        "(?:(?:a+|)(?:))*",   // variable width, but nothing to split after it
+        "(?:(?:a|b)?c*)*",
+        "(?:(?:ab[cd])?a?)*",
+        "(?:a?b{2}|a{3})*",
+        "(?:(?:a+|)(?:))*",
     ] {
         let result = transpile(pattern, &Options::default());
         assert!(

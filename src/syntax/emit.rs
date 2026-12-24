@@ -37,15 +37,6 @@ const UNASSIGNED: &str = "\\p{General_Category=Unassigned}";
 const EVERY_CHAR: &str = "\\u{0}-\\u{10FFFF}";
 const ASCII_RANGE: &str = "\\u{0}-\\u{7F}";
 
-/// How many pieces, and how many unrolled copies of a body, one repetition may
-/// expand into before the fill is refused.
-///
-/// Both blow-ups are real: distributing a concatenation over its factors'
-/// pieces is a cross product, and `E{0,m}` unrolls into `m` copies, so nesting
-/// two of them multiplies. The allowance is per outermost repetition and is
-/// shared by everything nested inside it, which bounds the emitted program at
-/// `FILL_BUDGET` times the pattern rather than exponentially in it. It is fixed:
-/// the builder's `size_limit` is ignored on this backend and does not move it.
 const FILL_BUDGET: usize = 256;
 
 pub fn emit(
@@ -96,25 +87,15 @@ enum Work {
     Operand(u32),
     Quant(u32, bool),
     Text(&'static str),
-    /// One alternative of a filled repetition's body.
     Piece(u32),
-    /// The same for a [`Piece::Loop`], without charging the budget for the loop
-    /// itself.
     Loop(u32),
-    /// The quantifier of a [`Piece::AtLeastOne`].
     QuantAtLeastOne(u32),
-    /// Remembers where in `caps` the next run of capture records begins.
     Mark,
-    /// Closes the latest `Mark`, moving the records since it in front of the
-    /// ones since the `Mark` before -- see [`Emitter::promote`].
     Promote,
-    /// Closes the latest `Mark`, leaving the records where they are.
     Unmark,
-    /// The end of a rewritten repetition; the payload is the one around it.
     EndFill(u32),
 }
 
-/// "No such index", for the `u32` links below.
 const NONE: u32 = u32::MAX;
 
 struct Emitter<'a> {
@@ -124,22 +105,10 @@ struct Emitter<'a> {
     props: &'a Props,
     case_mode: CaseMode,
     out: String,
-    /// `(Rust group, JS group)` for every capturing parenthesis emitted, in
-    /// *priority* order rather than emission order -- see [`Emitter::promote`].
     caps: Vec<(u32, u32)>,
-    /// The next JS group number. JS numbers by opening parenthesis and emission
-    /// is strictly left to right, so this is bumped exactly where a `(` goes
-    /// out.
     next_js: u32,
-    /// The open `Work::Mark`s, as offsets into `caps`.
     marks: Vec<usize>,
-    /// How much more the fill may emit. Charged per unrolled copy and per piece
-    /// that reaches the output, so a nest of rewrites cannot multiply its way
-    /// past it.
     budget: usize,
-    /// The innermost repetition being rewritten, or `NONE`. The budget is
-    /// charged to the outermost one rather than reset by every nested rewrite,
-    /// and its error names the innermost.
     filling: u32,
     pieces: Pieces,
 }
@@ -234,14 +203,7 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    // ---------------------------------------------------------------- groups
-
-    /// Writes a group's opening parenthesis, claiming a JS group number for a
-    /// capturing one.
-    ///
-    /// Named groups are emitted unnamed on purpose: JS identifier rules are
-    /// narrower than Rust's, and the name -> index map lives Rust-side anyway
-    /// (DESIGN.md 7.3).
+    // Named groups are emitted unnamed because JS identifier rules are narrower than Rust's.
     fn open_group(&mut self, node: &Node) {
         if node.kind == NodeKind::Capture {
             self.caps.push((node.a, self.next_js));
@@ -252,14 +214,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Moves the capture records emitted since the latest mark in front of
-    /// those emitted between it and the mark before.
-    ///
-    /// Priority order and emission order are the same everywhere except where a
-    /// rewrite emits the *same* subtree more than once: there the later copy is
-    /// the one upstream's last iteration would have written, so it has to come
-    /// first. Callers emit copy after copy and promote each one over what is
-    /// already there, which reverses the run without buffering it.
     fn promote(&mut self) {
         debug_assert!(self.marks.len() >= 2);
         let mid = self.marks.pop().unwrap_or(0);
@@ -268,8 +222,6 @@ impl<'a> Emitter<'a> {
             run.rotate_left(mid - start);
         }
     }
-
-    // ------------------------------------------------------------ repetition
 
     fn fill_err<T>(&self, code: ErrorCode) -> Result<T, Error> {
         self.err(self.tape.get(self.filling).span, code)
@@ -283,22 +235,6 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    /// Emits a repetition, rewriting it when its body can match the empty
-    /// string.
-    ///
-    /// `regex` (like Perl) lets an empty iteration happen and ends the loop
-    /// there, keeping whatever that iteration captured; JavaScript treats an
-    /// empty iteration as a *failure* and backtracks into the body's other
-    /// alternatives. The two are reconciled structurally, by never handing
-    /// JavaScript a quantifier whose body can match empty:
-    ///
-    /// * a bounded `E{n,m}` unrolls into copies, with each optional copy spelled
-    ///   as an *alternation* (`(?:E rest|)`) -- JS's empty-iteration check
-    ///   applies to quantifier iterations only, never to alternation, and
-    ///   unrolling is how upstream compiles `{n,m}` anyway;
-    /// * an unbounded `E*`/`E+`/`E{n,}` is split into pieces that each either
-    ///   never match empty or only match empty, and rebuilt so that the empty
-    ///   ones end the loop instead of iterating in it ([`Emitter::fill`]).
     fn repeat(
         &mut self,
         i: u32,
@@ -309,24 +245,13 @@ impl<'a> Emitter<'a> {
         let body = self.tape.only_child(i);
         let props = self.props.get(body);
         let (min, max) = node.bounds();
-        // A greedy `E?` whose body can never fail is just `E`: the
-        // zero-iteration branch is only ever reached after `E`'s own empty path
-        // has already failed the continuation at the same position, so it can
-        // never succeed where `E` did not. Emitting it as `E` keeps JavaScript
-        // from discarding the iteration's captures (DESIGN.md 5.3).
+        // Emit infallible greedy `E?` as bare `E` so JS doesn't drop captures on an empty iteration.
         if min == 0 && max == Some(1) && node.has(GREEDY) && props & SUCCEEDS != 0 {
             stack.push(Work::Node(body, prec));
             return Ok(());
         }
-        // These leave the quantifier alone.
-        //
-        // * a non-nullable body never reaches JS's empty-iteration check;
-        // * an exact count expands to a concatenation on both sides, so every
-        //   iteration is mandatory and the check is again unreachable;
-        // * a body that is always zero-width and captures nothing (`(?:\b)*`)
-        //   makes an abandoned iteration indistinguishable from a kept one.
         if props & NULLABLE == 0 || max == Some(min) || props & (EMPTY | CAPTURES) == EMPTY {
-            // `x{0}{0}` is legal in Rust and "Nothing to repeat" in JS.
+            // Stacked quantifiers like `x{0}{0}` are "Nothing to repeat" in JS without `(?:...)`.
             let grouped = prec == Prec::Atom;
             if grouped {
                 self.out.push_str("(?:");
@@ -339,8 +264,6 @@ impl<'a> Emitter<'a> {
         if outer == NONE {
             self.budget = FILL_BUDGET;
         }
-        // The rewrites push their steps in reading order; the stack wants them
-        // the other way round.
         let at = stack.len();
         match max {
             Some(max) => self.unroll(body, node.has(GREEDY), min, max, stack)?,
@@ -351,14 +274,6 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    /// `E{n,m}` as `n` mandatory copies followed by `m - n` alternation-encoded
-    /// optional ones, which is how upstream compiles it.
-    ///
-    /// `(?:E(?:E|)|)` rather than `E{0,2}`: the copies are alternatives, so
-    /// JavaScript's empty-iteration check never applies, and the preference
-    /// order of alternation backtracking is identical in both languages. A
-    /// group set by several copies resolves to the deepest one, which is the
-    /// iteration upstream would have written last.
     fn unroll(
         &mut self,
         body: u32,
@@ -384,10 +299,6 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    /// An unbounded repetition whose body can match the empty string.
-    ///
-    /// `E{n,}` is `n - 1` mandatory copies followed by the `E+` form, again
-    /// mirroring upstream's compilation.
     fn fill(
         &mut self,
         body: u32,
@@ -412,35 +323,6 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    /// The alternation a filled unbounded repetition becomes:
-    ///
-    /// ```text
-    /// (?: p1 T | p2 | p3 T | ... [| ] )      T = (?:nonempty pieces)*
-    /// ```
-    ///
-    /// -- one branch per piece, in the body's own preference order, with the
-    /// nonempty ones followed by a loop over the nonempty pieces and the empty
-    /// ones falling straight through to whatever comes after the repetition.
-    ///
-    /// That is a direct reading of what upstream's ε-closure does. Entering the
-    /// loop, it walks the body's alternatives in preference order; one that
-    /// matches empty arrives at the loop head having consumed nothing, and the
-    /// loop head's way back into the body is a state this closure has already
-    /// visited -- so the only way on is out, and an empty *first* iteration
-    /// ends the loop keeping whatever it captured. That is the head of the
-    /// alternation.
-    ///
-    /// After an iteration has consumed something, finishing the body reaches
-    /// the loop head again, and now re-entering the body is what the closure
-    /// tries first. Any empty alternative of the re-entered body leads straight
-    /// back to that loop head, which is *this* time already visited, so it
-    /// dies: from the second iteration on, only the consuming alternatives can
-    /// iterate and the loop leaves when they run out. That is `T`.
-    ///
-    /// When the nonempty pieces are consecutive -- which they are for nearly
-    /// every real pattern -- the branches sharing `T` are factored back
-    /// together into a single `(?:...)+`, so the body is emitted once instead
-    /// of once per branch.
     fn fill_alternation(
         &mut self,
         pieces: &[u32],
@@ -452,8 +334,6 @@ impl<'a> Emitter<'a> {
         let tail = self.loop_over(pieces, greedy, factored);
         let mut looped = false;
         steps.push(Work::Text("(?:"));
-        // A lazy `E*?` tries zero iterations before anything else; a greedy one
-        // tries them last.
         let mut sep = star && !greedy;
         for &p in pieces {
             let empty = self.pieces.is_empty(p);
@@ -470,8 +350,6 @@ impl<'a> Emitter<'a> {
                 looped = true;
                 steps.push(Work::Loop(tail));
             } else {
-                // The tail is the later iterations, so its copy of a group is
-                // the one upstream would have written last.
                 steps.push(Work::Mark);
                 steps.push(Work::Piece(p));
                 steps.push(Work::Mark);
@@ -483,7 +361,6 @@ impl<'a> Emitter<'a> {
         steps.push(Work::Text(if star && greedy { "|)" } else { ")" }));
     }
 
-    /// `(?:n1|...|nj)+` (or `*`) over a [`Piece::Loop`]'s body.
     fn piece_loop(&mut self, p: u32, stack: &mut Vec<Work>) {
         if let Piece::Loop {
             start,
@@ -517,7 +394,6 @@ impl<'a> Emitter<'a> {
             Piece::AtLeastOne(i) => {
                 let body = self.tape.only_child(i);
                 if self.tape.get(i).bounds().1 == Some(1) {
-                    // `E?` with its minimum raised is just `E`.
                     stack.push(Work::Node(body, Prec::Concat));
                 } else {
                     stack.push(Work::QuantAtLeastOne(i));
@@ -532,8 +408,6 @@ impl<'a> Emitter<'a> {
                 stack.push(Work::Piece(inner));
             }
             Piece::Concat(last) => {
-                // The factors can be copies of one unrolled body, in which case
-                // the later copy is the one upstream wrote last.
                 stack.push(Work::Unmark);
                 let mut at = last;
                 while let Some(&link) = self.pieces.links.get(at as usize) {
@@ -567,7 +441,6 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// The quantifier of `i`, whose minimum is zero, with that minimum raised.
     fn quantifier_at_least_one(&mut self, i: u32) {
         let node = *self.tape.get(i);
         match node.bounds().1 {
@@ -962,33 +835,14 @@ impl<'a> Emitter<'a> {
     }
 }
 
-// A *piece* is one alternative of a subexpression, split far enough that it is
-// pure: either it can never match the empty string, or every match of it is
-// empty. Splitting stops as soon as that holds, so `ab`, `a+` and `(?:\b|$)`
-// are each a single piece and only genuinely mixed subexpressions cost
-// anything.
-//
-// `split(E)` is ordered: `E` is equivalent to its pieces alternated, with the
-// same preference order. That is what lets a repetition be rebuilt out of them.
-//
-// Pieces follow the tape's example: they are `Copy`, they live in one arena,
-// and they name each other -- and the tape nodes they stand for -- by index. A
-// piece that several alternatives share is therefore stored once.
-
-/// How far matches of a piece can reach. Ordered, so that a chain of factors is
-/// as loose as its loosest one.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Width {
-    /// Every match is empty.
     Empty,
-    /// Every match spans the same number of characters, not zero.
     Fixed,
-    /// Matches can differ in length.
     Variable,
 }
 
 impl Width {
-    /// The width of a node with these `analyze` properties.
     fn of(props: u8) -> Width {
         if props & EMPTY != 0 {
             Width::Empty
@@ -1000,40 +854,25 @@ impl Width {
     }
 }
 
-/// One alternative of a repetition body.
 #[derive(Clone, Copy)]
 enum Piece {
-    /// Matches the empty string unconditionally.
     Empty,
-    /// A tape node, emitted by the ordinary path.
     Node(u32),
-    /// A repetition node with its minimum raised to one, so this piece cannot
-    /// match empty. Its own greediness is kept: the piece is still that
-    /// quantifier, however the loop it ends up in is quantified.
     AtLeastOne(u32),
-    /// The `(?:...)+` or `(?:...)*` the nonempty pieces of a filled repetition
-    /// become: `start..end` of [`Pieces::loops`].
     Loop {
         start: u32,
         end: u32,
         greedy: bool,
         plus: bool,
     },
-    /// A group node, around one piece of its body.
     Group(u32, u32),
-    /// The last [`Link`] of a chain of factors.
     Concat(u32),
 }
 
-/// One factor of a [`Piece::Concat`], linked to the one on its left. Chains
-/// share their prefixes, which is what makes distributing one factor over many
-/// alternatives cheap, and right to left is the order the work stack wants.
 #[derive(Clone, Copy)]
 struct Link {
-    /// The factor to the left, or `NONE`.
     prev: u32,
     piece: u32,
-    /// The combined width of every factor up to and including this one.
     width: Width,
 }
 
@@ -1055,7 +894,6 @@ impl Pieces {
         self.items.get(p as usize).map_or(Piece::Empty, |x| x.0)
     }
 
-    /// Every match of this piece is empty.
     fn is_empty(&self, p: u32) -> bool {
         self.width(p) == Width::Empty
     }
@@ -1076,7 +914,6 @@ impl Pieces {
         self.links.len() as u32 - 1
     }
 
-    /// Closes factor chains off into pieces.
     fn concats(&mut self, chains: Vec<u32>) -> Vec<u32> {
         let mut out = Vec::with_capacity(chains.len());
         for last in chains {
@@ -1087,7 +924,6 @@ impl Pieces {
     }
 }
 
-/// Reverses everything pushed since the stack was `at` long.
 fn reverse_from(stack: &mut [Work], at: usize) {
     if let Some(steps) = stack.get_mut(at..) {
         steps.reverse();
@@ -1095,22 +931,7 @@ fn reverse_from(stack: &mut [Work], at: usize) {
 }
 
 impl Emitter<'_> {
-    /// Refuses the shapes the branch-and-tail rewrite cannot reproduce. Both
-    /// come from the same place: an iteration that is *part way* through the
-    /// body when the loop's fate is decided.
-    ///
-    /// The tail loop assumes that once an iteration has consumed something, the
-    /// only way on is another nonempty alternative, and that leaving the loop
-    /// is what happens when they all fail. Upstream agrees -- unless the
-    /// unfinished iteration can itself reach the end of the body through an
-    /// alternative it prefers to a consuming one. Then upstream offers the exit
-    /// at that point, ahead of the consuming alternative, and a plain
-    /// quantifier has nowhere to put it: `(?:a*b*?)*` over "ab" matches "a"
-    /// upstream and would match "ab" here.
-    ///
-    /// So: anything that can be reached after consuming must prefer its empty
-    /// alternatives last (`analyze::EMPTY_LAST`). The `bool` on the stack tracks
-    /// that. The repetition arm adds the mirror-image case.
+    // Upstream can leave the loop mid-iteration if the rest of the body prefers empty; JS can't.
     fn check_tail(&self, body: u32) -> Result<(), Error> {
         let tape = self.tape;
         let mut stack = vec![(body, false)];
@@ -1126,9 +947,6 @@ impl Emitter<'_> {
                     }
                 }
                 NodeKind::Concat => {
-                    // A factor comes after something that consumed when any
-                    // factor to its left can. Right to left, so find the
-                    // leftmost of those first.
                     let mut first = NONE;
                     for c in tape.children_rev(i) {
                         if !self.props.has(c, EMPTY) {
@@ -1144,24 +962,9 @@ impl Emitter<'_> {
                 | NodeKind::OneOrMore
                 | NodeKind::Range => {
                     let (min, max) = node.bounds();
-                    // An unbounded lazy quantifier is the same problem reached
-                    // from the other side. It compiles to a loop, an iteration
-                    // of the *outer* repetition can end inside that loop, and
-                    // upstream then refuses to re-enter the body through a
-                    // state it has already visited -- so the inner loop grows
-                    // the iteration it is already in rather than starting a new
-                    // one. Preferring fewer characters first, that is
-                    // observable: `(?:\w*?|x)+?` over "abc" leaves a group
-                    // inside it spanning all three characters upstream and only
-                    // the last one here. (A greedy loop takes the longest
-                    // iteration first, so the split it would disagree about is
-                    // only ever reached after a shorter total has already
-                    // failed.)
                     if max.is_none() && min == 0 && !node.has(GREEDY) {
                         return self.fill_err(ErrorCode::RepeatEmptyOrder);
                     }
-                    // A repetition that can run twice puts its own body after
-                    // something that consumed.
                     let inner = tape.only_child(i);
                     let again = max != Some(1) && !self.props.has(inner, EMPTY);
                     stack.push((inner, consumed || again));
@@ -1172,18 +975,11 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    /// The ordered pieces of the subexpression `i`.
-    ///
-    /// Recursive, unlike the rest of the emitter, but every call is charged to
-    /// the budget -- so `FILL_BUDGET` bounds the depth, whatever the pattern's
-    /// nesting.
     fn split(&mut self, i: u32) -> Result<Vec<u32>, Error> {
         self.spend(1)?;
         let tape = self.tape;
         let node = *tape.get(i);
         let props = self.props.get(i);
-        // Already pure: no split can make it purer, and this is where the
-        // recursion stops for every subexpression that is not itself mixed.
         if props & NULLABLE == 0 || props & EMPTY != 0 {
             let width = Width::of(props);
             return Ok(vec![self.pieces.add(Piece::Node(i), width)]);
@@ -1207,9 +1003,6 @@ impl Emitter<'_> {
                     }
                     return Ok(out);
                 }
-                // The leftmost factor's choice of piece is the outermost one,
-                // as it is for backtracking. `distribute` refuses the cases
-                // where a choice made *inside* a piece would matter too.
                 let mut acc = vec![NONE];
                 for c in children {
                     let next = self.split(c)?;
@@ -1217,21 +1010,11 @@ impl Emitter<'_> {
                 }
                 Ok(self.pieces.concats(acc))
             }
-            // Everything but a repetition is either non-nullable or always
-            // empty, and was returned whole above.
             _ => self.split_repeat(i, &node),
         }
     }
 
-    /// Every chain in `acc` extended by every piece in `next`.
-    ///
-    /// `X(p|q)` tries both `p` and `q` before `X` backtracks, while `Xp|Xq`
-    /// tries every way of matching `X` with `p` before it tries `q` at all. The
-    /// two agree when every match of `X` ends in the same place: what follows
-    /// then succeeds or fails the same way whichever of them came before it, so
-    /// only the first is ever used. A fixed width guarantees that; anything
-    /// else is refused, because `(?:.*a*)+` really does match differently once
-    /// split.
+    // `Xp|Xq` only keeps the preference order of `X(p|q)` if every match of `X` has the same width.
     fn distribute(&mut self, acc: &[u32], next: &[u32]) -> Result<Vec<u32>, Error> {
         if next.len() > 1
             && acc
@@ -1255,10 +1038,6 @@ impl Emitter<'_> {
         let greedy = node.has(GREEDY);
         let (min, max) = node.bounds();
         if !self.props.has(body, NULLABLE) {
-            // `min` is zero here: a non-nullable body with a positive minimum
-            // makes the whole repetition non-nullable, which never gets split.
-            // `E?` with its minimum raised is just `E`; any other maximum leaves
-            // the count open.
             let width = match max {
                 Some(1) => Width::of(self.props.get(body)),
                 _ => Width::Variable,
@@ -1269,11 +1048,7 @@ impl Emitter<'_> {
         }
         let pieces = self.split(body)?;
         let (copies, tail) = match max {
-            // The unrolled form, distributed. Exponential in `max - min`, which
-            // is what the budget is for.
             Some(max) => {
-                // The optional copies, built innermost first: each wraps the
-                // last in `(?: E rest | )`.
                 let mut tail = vec![self.pieces.add(Piece::Empty, Width::Empty)];
                 for _ in min..max {
                     let acc = self.distribute(&[NONE], &pieces)?;
@@ -1283,8 +1058,6 @@ impl Emitter<'_> {
                 }
                 (min, tail)
             }
-            // The filled form's own pieces: the branches of the alternation
-            // `fill_alternation` emits.
             None => {
                 self.check_tail(body)?;
                 let factored = self.consuming_run_unbroken(&pieces);
@@ -1309,7 +1082,6 @@ impl Emitter<'_> {
                 if min < 2 {
                     return Ok(out);
                 }
-                // `E{n,}` is `n - 1` mandatory copies then the `E+` form.
                 (min - 1, out)
             }
         };
@@ -1321,13 +1093,11 @@ impl Emitter<'_> {
         Ok(self.pieces.concats(acc))
     }
 
-    /// Adds the zero-iterations alternative: last when greedy, first when lazy.
     fn add_empty(&mut self, out: &mut Vec<u32>, greedy: bool) {
         let empty = self.pieces.add(Piece::Empty, Width::Empty);
         out.insert(if greedy { out.len() } else { 0 }, empty);
     }
 
-    /// The loop over the nonempty pieces of `pieces`.
     fn loop_over(&mut self, pieces: &[u32], greedy: bool, plus: bool) -> u32 {
         let start = self.pieces.loops.len() as u32;
         for &p in pieces {
@@ -1347,12 +1117,6 @@ impl Emitter<'_> {
         )
     }
 
-    /// Are the nonempty pieces consecutive?
-    ///
-    /// When they are -- which is so for nearly every real pattern -- the
-    /// branches that would each carry a copy of the tail loop are adjacent, so
-    /// they can be factored back into one `(?:...)+` and the body is emitted
-    /// once instead of once per branch.
     fn consuming_run_unbroken(&self, pieces: &[u32]) -> bool {
         let mut runs = 0;
         let mut inside = false;

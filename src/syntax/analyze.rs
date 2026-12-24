@@ -14,40 +14,19 @@ pub enum CaseMode {
     PerNode,
 }
 
-/// Rust capture index -> the JS capture indices it may live in, plus the name
-/// table.
-///
-/// Usually the mapping is the identity: both languages number by opening
-/// parenthesis, and most of what we emit is a one-for-one transcription. The
-/// nullable-repetition fill (`emit::fill`) breaks that -- it duplicates the
-/// body of a repetition, so one Rust group can end up spelled as several JS
-/// groups, of which at most a few participate in any given match. Each Rust
-/// group therefore maps to a *priority list*: the first entry that participated
-/// is the one whose span upstream would have reported.
-///
-/// The lists are stored flat rather than as a `Vec<Vec<u32>>`: a `Vec` per
-/// group is an allocation per group for a list that is one element long in
-/// almost every pattern.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupMap {
-    /// Every group's candidates, concatenated.
     to_js: Vec<u32>,
-    /// `starts[k]..starts[k + 1]` is group `k`'s slice of `to_js`. One longer
-    /// than the number of groups.
     starts: Vec<u32>,
     pub names: Vec<Option<String>>,
 }
 
 impl GroupMap {
-    /// Builds the map from the `(rust group, JS group)` pairs the emitter
-    /// recorded, which are already in priority order.
     pub fn new(names: Vec<Option<String>>, caps: &[(u32, u32)]) -> GroupMap {
         let mut to_js = Vec::with_capacity(names.len());
         let mut starts = Vec::with_capacity(names.len() + 1);
         starts.push(0);
         for k in 0..names.len() as u32 {
-            // Group 0 is the whole match, which is JS group 0 and is never
-            // emitted as a parenthesis.
             if k == 0 {
                 to_js.push(0);
             } else {
@@ -74,18 +53,8 @@ impl GroupMap {
         self.len() == 0
     }
 
-    /// The JS groups Rust group `k` may live in, most-preferred first.
-    ///
-    /// Several can participate in one match -- both mandatory copies in
-    /// `X(.?){2,3}Y` always do -- which is why the order matters: the first one
-    /// that participated is the one upstream's last iteration would have
-    /// written. None may participate either, when the group is unset or upstream
-    /// deleted it along with a `{0}` repetition.
     pub fn candidates(&self, k: usize) -> &[u32] {
-        // `get` rather than `[lo..hi]`: a slice range that is out of bounds
-        // panics with a *formatted* message, which is what would drag
-        // `core::fmt` into every web binary (`syntax::fmt`, and the symbol
-        // check in `ci/size-report.sh`).
+        // `get` rather than slicing, whose panic message would pull in `core::fmt`.
         let lo = self.starts.get(k).copied().unwrap_or(0) as usize;
         let hi = self.starts.get(k + 1).copied().unwrap_or(0) as usize;
         self.to_js.get(lo..hi).unwrap_or(&[])
@@ -101,16 +70,9 @@ pub const SUCCEEDS: u8 = 1 << 1;
 pub const EMPTY: u8 = 1 << 2;
 pub const CAPTURES: u8 = 1 << 3;
 pub const CONDITIONAL: u8 = 1 << 4;
-/// Do all of its empty alternatives come after all of its consuming ones?
-/// Trivially so when it is never empty, or never anything else. This is what
-/// decides whether a nullable repetition body can be rewritten at all
-/// (`emit::check_tail`).
 pub const EMPTY_LAST: u8 = 1 << 5;
 
-/// Do all of its matches span the same number of characters? Conservative: an
-/// alternation only counts when its branches are all empty or all [`ONE`].
 pub const FIXED: u8 = 1 << 6;
-/// Does every match of it span exactly one character? Implies [`FIXED`].
 pub const ONE: u8 = 1 << 7;
 
 pub struct Props(Vec<u8>);
@@ -127,9 +89,6 @@ impl Props {
 
 pub struct Analysis {
     pub case_mode: CaseMode,
-    /// The capture names, indexed by Rust group, already truncated to the
-    /// groups upstream keeps. The emitter turns this into a [`GroupMap`] once
-    /// it knows which JS groups each one landed in.
     pub names: Vec<Option<String>>,
     pub static_explicit_captures_len: Option<usize>,
     pub props: Props,
@@ -204,8 +163,6 @@ fn fold(tape: &Tape) -> Props {
                 let dead = max == Some(0);
                 let body = props[(i - 1) as usize];
                 let mut bits = 0;
-                // A lazy quantifier that may run zero times prefers the empty
-                // alternative first.
                 if node.has(GREEDY) || min > 0 {
                     bits |= body & EMPTY_LAST;
                 }
@@ -272,8 +229,6 @@ fn combine(tape: &Tape, props: &[u8], i: u32) -> (u8, u8) {
     (all, any)
 }
 
-/// Once a branch of the alternation `i` can match empty, is every later branch
-/// always empty? Otherwise a consuming alternative sits behind an empty one.
 fn empties_trail(tape: &Tape, props: &[u8], i: u32) -> bool {
     let mut consuming_after = false;
     for c in tape.children_rev(i) {
@@ -460,14 +415,10 @@ impl Ctx<'_> {
         Ok(())
     }
 
-    // JS clears captures each iteration (fails on `CONDITIONAL`). This runs on the original
-    // pattern, before any of `emit`'s rewrites. The nullable-repetition fill relies on it: it
-    // maps one Rust group onto several JS ones and resolves them by "first participating wins",
-    // which is upstream's overwrite rule only because every path through the body sets every
-    // group in it.
     fn check_repeat(&self, i: u32, node: &Node) -> Result<(), Error> {
         let (_, max) = node.bounds();
         let body = self.tape.only_child(i);
+        // JS clears captures each iteration (fails on `CONDITIONAL`).
         if max.map_or(true, |max| max > 1) && self.props.has(body, CONDITIONAL) {
             return self.err(node.span, ErrorCode::RepeatConditionalCapture);
         }

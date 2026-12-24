@@ -179,7 +179,6 @@ const HAYSTACK_ALPHABET: &[&str] = &[
     "\u{a0}",
 ];
 
-/// Leaves for [`Generator::dense`]. The repeats are the weights.
 const DENSE_LEAVES: &[&str] = &[
     "a", "a", "a", "a", "b", "b", "b", "b", ".", ".", "", "^", "$", "\\b", "\\B",
 ];
@@ -205,12 +204,6 @@ impl Generator {
         }
     }
 
-    /// Small alphabets, short haystacks and many quantifiers.
-    ///
-    /// Preference-order mistakes only show when neighbouring factors compete
-    /// for the same characters, as in `(?:.*a*)+`. The full grammar draws from
-    /// alphabets so wide that they almost never do, so it is run alongside this
-    /// one rather than instead of it.
     pub fn dense(rng: Rng) -> Generator {
         Generator {
             dense: true,
@@ -273,9 +266,6 @@ impl Generator {
     }
 
     fn concat(&mut self) -> String {
-        // An empty alternation branch makes everything around it nullable, and
-        // a nullable body under a quantifier is the shape `emit::fill` rewrites
-        // -- the subtlest thing the emitter does, so it is worth reaching often.
         let n = if self.rng.chance(4) {
             0
         } else {
@@ -290,9 +280,7 @@ impl Generator {
 
     fn repeat(&mut self) -> String {
         let atom = self.atom();
-        // About two thirds of atoms in dense mode, one third otherwise.
         let quantified = self.rng.chance(3) != self.dense;
-        // An empty leaf needs something for the quantifier to hang off.
         let atom = if self.dense && atom.is_empty() {
             "(?:)".to_string()
         } else {

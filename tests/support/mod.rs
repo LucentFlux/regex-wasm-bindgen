@@ -16,11 +16,6 @@ pub struct JsCase {
 
 pub type Spans = Vec<Option<(usize, usize)>>;
 
-/// Turns the shim's *JavaScript* group spans into Rust ones.
-///
-/// The runtime does the same thing (`web/runtime.rs`), and for the same reason:
-/// a rewrite can spell one Rust group as several JS groups, of which the first
-/// participating candidate is the one upstream would have reported.
 pub fn resolve_groups(spans: &Spans, groups: &GroupMap) -> Spans {
     (0..groups.len())
         .map(|k| {
@@ -35,11 +30,6 @@ pub fn resolve_groups(spans: &Spans, groups: &GroupMap) -> Spans {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsOutcome {
     Error(String),
-    /// The engine did not finish inside [`TIMEOUT`]. Not a mismatch: the web
-    /// backend has never promised upstream's linear-time guarantee, and the
-    /// nullable-repetition rewrite in particular emits shapes (`(?:X+)+`) that
-    /// backtrack catastrophically on a haystack that ultimately fails. Reported
-    /// rather than waited on, so one such case cannot hang the nightly batch.
     Timeout,
     Ok {
         is_match: bool,
@@ -48,15 +38,8 @@ pub enum JsOutcome {
     },
 }
 
-/// How long a whole batch gets before it is assumed to be backtracking
-/// forever. Generous: a batch of 512 ordinary cases finishes in milliseconds.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Runs a whole batch through one `node` process.
-///
-/// A batch that does not finish is halved and retried, down to the single case
-/// that is spinning, so one catastrophically-backtracking pattern costs its
-/// batch a few restarts rather than the whole run.
 pub fn run_js(cases: &[JsCase]) -> Vec<JsOutcome> {
     match run_batch(cases) {
         Some(out) => out,
@@ -70,7 +53,6 @@ pub fn run_js(cases: &[JsCase]) -> Vec<JsOutcome> {
     }
 }
 
-/// `None` if the batch timed out.
 fn run_batch(cases: &[JsCase]) -> Option<Vec<JsOutcome>> {
     if cases.is_empty() {
         return Some(Vec::new());
@@ -103,12 +85,7 @@ fn run_batch(cases: &[JsCase]) -> Option<Vec<JsOutcome>> {
             .write_all(buf.as_bytes())
             .expect("write cases to node");
     }
-    // The shim reads to EOF, so its stdin has to be closed before it will
-    // produce anything -- `wait_with_output` does that by taking the child, and
-    // waiting with a deadline cannot.
     drop(child.stdin.take());
-    // Drained on another thread for the same reason: a full pipe would block
-    // the shim, and a blocked shim never exits for the deadline to observe.
     let mut stdout = child.stdout.take().expect("piped stdout");
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
@@ -138,11 +115,6 @@ fn run_batch(cases: &[JsCase]) -> Option<Vec<JsOutcome>> {
     )
 }
 
-/// `Child::wait` with a deadline. `None` means the deadline passed and the
-/// child was killed.
-///
-/// Polled rather than threaded: `wait_timeout` is not in `std`, and a reaper
-/// thread would have to own the child to be able to kill it.
 fn wait_with_timeout(child: &mut Child) -> Option<std::process::ExitStatus> {
     let deadline = std::time::Instant::now() + TIMEOUT;
     loop {
