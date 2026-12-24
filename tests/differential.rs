@@ -58,7 +58,7 @@ struct Report {
     rejected: Vec<(String, usize)>,
     /// Patterns the host engine did not finish inside the shim's deadline.
     /// Not failures: the emitted program is a backtracking one and the web
-    /// backend has never promised linear time (README "Compatibility"). Listed
+    /// backend has never promised linear time (README "Caveats"). Listed
     /// so the shapes the rewrite produces stay visible.
     timeouts: Vec<String>,
     /// Patterns where upstream's own optimiser changed the answer and the web
