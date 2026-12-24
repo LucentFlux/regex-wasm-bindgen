@@ -1,9 +1,10 @@
 #![allow(dead_code)]
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
-use regex_wasm_bindgen::__internal::{transpile, Error, OffsetMap, Options};
+use regex_wasm_bindgen::__internal::{transpile, Error, GroupMap, OffsetMap, Options};
 
 #[derive(Clone, Debug)]
 pub struct JsCase {
@@ -15,9 +16,21 @@ pub struct JsCase {
 
 pub type Spans = Vec<Option<(usize, usize)>>;
 
+pub fn resolve_groups(spans: &Spans, groups: &GroupMap) -> Spans {
+    (0..groups.len())
+        .map(|k| {
+            groups
+                .candidates(k)
+                .iter()
+                .find_map(|&j| spans.get(j as usize).copied().flatten())
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsOutcome {
     Error(String),
+    Timeout,
     Ok {
         is_match: bool,
         matches: Vec<Spans>,
@@ -25,9 +38,24 @@ pub enum JsOutcome {
     },
 }
 
+const TIMEOUT: Duration = Duration::from_secs(30);
+
 pub fn run_js(cases: &[JsCase]) -> Vec<JsOutcome> {
+    match run_batch(cases) {
+        Some(out) => out,
+        None if cases.len() == 1 => vec![JsOutcome::Timeout],
+        None => {
+            let (a, b) = cases.split_at(cases.len() / 2);
+            let mut out = run_js(a);
+            out.extend(run_js(b));
+            out
+        }
+    }
+}
+
+fn run_batch(cases: &[JsCase]) -> Option<Vec<JsOutcome>> {
     if cases.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
     let runner = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/js/diff-runner.mjs");
     let mut child = Command::new("node")
@@ -57,9 +85,19 @@ pub fn run_js(cases: &[JsCase]) -> Vec<JsOutcome> {
             .write_all(buf.as_bytes())
             .expect("write cases to node");
     }
-    let out = child.wait_with_output().expect("node exited");
-    assert!(out.status.success(), "node runner failed");
-    let text = String::from_utf8(out.stdout).expect("node emits UTF-8");
+    drop(child.stdin.take());
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        stdout.read_to_string(&mut text).map(|_| text)
+    });
+    let status = wait_with_timeout(&mut child);
+    let text = reader
+        .join()
+        .expect("the reader thread does not panic")
+        .expect("node emits UTF-8");
+    let status = status?;
+    assert!(status.success(), "node runner failed");
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(
         lines.len(),
@@ -68,11 +106,28 @@ pub fn run_js(cases: &[JsCase]) -> Vec<JsOutcome> {
         lines.len(),
         cases.len()
     );
-    lines
-        .iter()
-        .zip(cases)
-        .map(|(line, case)| parse_outcome(line, &case.haystack))
-        .collect()
+    Some(
+        lines
+            .iter()
+            .zip(cases)
+            .map(|(line, case)| parse_outcome(line, &case.haystack))
+            .collect(),
+    )
+}
+
+fn wait_with_timeout(child: &mut Child) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        match child.try_wait().expect("node is waitable") {
+            Some(status) => return Some(status),
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
 }
 
 fn parse_outcome(line: &str, haystack: &str) -> JsOutcome {

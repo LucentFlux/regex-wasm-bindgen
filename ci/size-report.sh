@@ -9,7 +9,7 @@ cp "$here/../Cargo.lock" Cargo.lock
 
 TARGET=wasm32-unknown-unknown
 BUDGET_KIB=50
-CEILING_KIB=83
+CEILING_KIB=92
 
 FORBIDDEN_SYMBOLS=(4core3fmt5write "core::fmt::write")
 

@@ -179,12 +179,17 @@ const HAYSTACK_ALPHABET: &[&str] = &[
     "\u{a0}",
 ];
 
+const DENSE_LEAVES: &[&str] = &[
+    "a", "a", "a", "a", "b", "b", "b", "b", ".", ".", "", "^", "$", "\\b", "\\B",
+];
+
 pub struct Generator {
     rng: Rng,
     depth: u32,
     groups: u32,
     ascii_only: bool,
     named: bool,
+    dense: bool,
 }
 
 impl Generator {
@@ -195,6 +200,14 @@ impl Generator {
             groups: 0,
             ascii_only: false,
             named: false,
+            dense: false,
+        }
+    }
+
+    pub fn dense(rng: Rng) -> Generator {
+        Generator {
+            dense: true,
+            ..Generator::new(rng)
         }
     }
 
@@ -207,6 +220,9 @@ impl Generator {
 
     fn options(&mut self) -> Options {
         let mut o = Options::default();
+        if self.dense {
+            return o;
+        }
         if self.rng.chance(3) {
             o.flags = Flags {
                 case_insensitive: self.rng.chance(3),
@@ -228,6 +244,10 @@ impl Generator {
     }
 
     pub fn haystack(&mut self) -> String {
+        if self.dense {
+            let len = self.rng.below(6);
+            return (0..len).map(|_| self.rng.pick_str(&["a", "b"])).collect();
+        }
         let len = self.rng.below(14);
         let mut s = String::new();
         for _ in 0..len {
@@ -246,7 +266,7 @@ impl Generator {
     }
 
     fn concat(&mut self) -> String {
-        let n = if self.rng.chance(8) {
+        let n = if self.rng.chance(4) {
             0
         } else {
             1 + self.rng.below(3)
@@ -260,7 +280,13 @@ impl Generator {
 
     fn repeat(&mut self) -> String {
         let atom = self.atom();
-        if self.rng.chance(3) {
+        let quantified = self.rng.chance(3) != self.dense;
+        let atom = if self.dense && atom.is_empty() {
+            "(?:)".to_string()
+        } else {
+            atom
+        };
+        if quantified {
             let q = match self.rng.below(6) {
                 0 => "?".to_string(),
                 1 => "*".to_string(),
@@ -282,6 +308,13 @@ impl Generator {
     fn atom(&mut self) -> String {
         if self.depth >= 3 {
             return self.leaf();
+        }
+        if self.dense {
+            return match self.rng.below(5) {
+                0 => self.group("("),
+                1 => self.group("(?:"),
+                _ => self.leaf(),
+            };
         }
         match self.rng.below(12) {
             0 => self.group("("),
@@ -346,6 +379,9 @@ impl Generator {
     }
 
     fn leaf(&mut self) -> String {
+        if self.dense {
+            return self.rng.pick_str(DENSE_LEAVES).to_string();
+        }
         match self.rng.below(10) {
             0 => self.rng.pick_str(ASSERTIONS).to_string(),
             1 => self.rng.pick_str(PERL_CLASSES).to_string(),

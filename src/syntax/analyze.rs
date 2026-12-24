@@ -16,17 +16,48 @@ pub enum CaseMode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupMap {
-    pub to_js: Vec<u32>,
+    to_js: Vec<u32>,
+    starts: Vec<u32>,
     pub names: Vec<Option<String>>,
 }
 
 impl GroupMap {
+    pub fn new(names: Vec<Option<String>>, caps: &[(u32, u32)]) -> GroupMap {
+        let mut to_js = Vec::with_capacity(names.len());
+        let mut starts = Vec::with_capacity(names.len() + 1);
+        starts.push(0);
+        for k in 0..names.len() as u32 {
+            if k == 0 {
+                to_js.push(0);
+            } else {
+                for &(rust, js) in caps {
+                    if rust == k {
+                        to_js.push(js);
+                    }
+                }
+            }
+            starts.push(to_js.len() as u32);
+        }
+        GroupMap {
+            to_js,
+            starts,
+            names,
+        }
+    }
+
     pub fn len(&self) -> usize {
-        self.to_js.len()
+        self.starts.len() - 1
     }
 
     pub fn is_empty(&self) -> bool {
-        self.to_js.is_empty()
+        self.len() == 0
+    }
+
+    pub fn candidates(&self, k: usize) -> &[u32] {
+        // `get` rather than slicing, whose panic message would pull in `core::fmt`.
+        let lo = self.starts.get(k).copied().unwrap_or(0) as usize;
+        let hi = self.starts.get(k + 1).copied().unwrap_or(0) as usize;
+        self.to_js.get(lo..hi).unwrap_or(&[])
     }
 
     pub fn index_of_name(&self, name: &str) -> Option<usize> {
@@ -39,6 +70,10 @@ pub const SUCCEEDS: u8 = 1 << 1;
 pub const EMPTY: u8 = 1 << 2;
 pub const CAPTURES: u8 = 1 << 3;
 pub const CONDITIONAL: u8 = 1 << 4;
+pub const EMPTY_LAST: u8 = 1 << 5;
+
+pub const FIXED: u8 = 1 << 6;
+pub const ONE: u8 = 1 << 7;
 
 pub struct Props(Vec<u8>);
 
@@ -54,7 +89,7 @@ impl Props {
 
 pub struct Analysis {
     pub case_mode: CaseMode,
-    pub groups: GroupMap,
+    pub names: Vec<Option<String>>,
     pub static_explicit_captures_len: Option<usize>,
     pub props: Props,
 }
@@ -105,10 +140,7 @@ pub fn analyze(pattern: &str, parsed: &Parsed, opts: &Options) -> Result<Analysi
 
     Ok(Analysis {
         case_mode,
-        groups: GroupMap {
-            to_js: (0..live_len as u32).collect(),
-            names,
-        },
+        names,
         static_explicit_captures_len,
         props,
     })
@@ -119,11 +151,11 @@ fn fold(tape: &Tape) -> Props {
     let mut props = vec![0u8; nodes.len()];
     for (i, node) in nodes.iter().enumerate() {
         let i = i as u32;
-        let structural = NULLABLE | SUCCEEDS | EMPTY;
-        let bits = match node.kind {
+        let structural = NULLABLE | SUCCEEDS | EMPTY | EMPTY_LAST | FIXED;
+        let mut bits = match node.kind {
             NodeKind::Empty => NULLABLE | SUCCEEDS | EMPTY,
             NodeKind::Assertion => NULLABLE | EMPTY,
-            NodeKind::Literal | NodeKind::Dot | NodeKind::Class => 0,
+            NodeKind::Literal | NodeKind::Dot | NodeKind::Class => FIXED | ONE,
             NodeKind::Capture => props[(i - 1) as usize] | CAPTURES,
             NodeKind::NonCapturing => props[(i - 1) as usize],
             NodeKind::ZeroOrOne | NodeKind::ZeroOrMore | NodeKind::OneOrMore | NodeKind::Range => {
@@ -131,6 +163,9 @@ fn fold(tape: &Tape) -> Props {
                 let dead = max == Some(0);
                 let body = props[(i - 1) as usize];
                 let mut bits = 0;
+                if node.has(GREEDY) || min > 0 {
+                    bits |= body & EMPTY_LAST;
+                }
                 if min == 0 || body & NULLABLE != 0 {
                     bits |= NULLABLE;
                 }
@@ -139,6 +174,9 @@ fn fold(tape: &Tape) -> Props {
                 }
                 if dead || body & EMPTY != 0 {
                     bits |= EMPTY;
+                }
+                if max == Some(min) {
+                    bits |= body & FIXED;
                 }
                 if !dead && body & CAPTURES != 0 {
                     bits |= CAPTURES;
@@ -154,14 +192,27 @@ fn fold(tape: &Tape) -> Props {
             }
             NodeKind::Alternate => {
                 let (all, any) = combine(tape, &props, i);
-                let mut bits = (any & (NULLABLE | SUCCEEDS | CAPTURES)) | (all & EMPTY);
+                let mut bits = (any & (NULLABLE | SUCCEEDS | CAPTURES)) | (all & (EMPTY | ONE));
+                if all & ONE != 0 {
+                    bits |= FIXED;
+                }
                 if bits & CAPTURES != 0 {
                     bits |= CONDITIONAL;
+                }
+                if all & EMPTY_LAST != 0 && empties_trail(tape, &props, i) {
+                    bits |= EMPTY_LAST;
                 }
                 bits
             }
             _ => 0,
         };
+        let pure = bits & NULLABLE == 0 || bits & EMPTY != 0;
+        if pure {
+            bits |= EMPTY_LAST;
+        }
+        if bits & EMPTY != 0 {
+            bits |= FIXED;
+        }
         props[i as usize] = bits;
     }
     Props(props)
@@ -176,6 +227,18 @@ fn combine(tape: &Tape, props: &[u8], i: u32) -> (u8, u8) {
         any |= bits;
     }
     (all, any)
+}
+
+fn empties_trail(tape: &Tape, props: &[u8], i: u32) -> bool {
+    let mut consuming_after = false;
+    for c in tape.children_rev(i) {
+        let bits = props.get(c as usize).copied().unwrap_or(0);
+        if bits & NULLABLE != 0 && consuming_after {
+            return false;
+        }
+        consuming_after = consuming_after || bits & EMPTY == 0;
+    }
+    true
 }
 
 fn static_captures(tape: &Tape) -> Option<usize> {
@@ -353,27 +416,13 @@ impl Ctx<'_> {
     }
 
     fn check_repeat(&self, i: u32, node: &Node) -> Result<(), Error> {
-        let (min, max) = node.bounds();
-        let body = self.props.get(self.tape.only_child(i));
-        // JS clears captures each iteration (fails on `CONDITIONAL`), and treats empty
-        // iterations as failure/backtracking (`max == Some(min)`, lazy `E??`, infallible
-        // greedy `E?`, and capture-free zero-width bodies are exempt).
-        if max.map_or(true, |max| max > 1) && body & CONDITIONAL != 0 {
+        let (_, max) = node.bounds();
+        let body = self.tape.only_child(i);
+        // JS clears captures each iteration (fails on `CONDITIONAL`).
+        if max.map_or(true, |max| max > 1) && self.props.has(body, CONDITIONAL) {
             return self.err(node.span, ErrorCode::RepeatConditionalCapture);
         }
-        if body & NULLABLE == 0 {
-            return Ok(());
-        }
-        if max == Some(min) {
-            return Ok(());
-        }
-        if min == 0 && max == Some(1) && (!node.has(GREEDY) || body & SUCCEEDS != 0) {
-            return Ok(());
-        }
-        if body & EMPTY != 0 && body & CAPTURES == 0 {
-            return Ok(());
-        }
-        self.err(node.span, ErrorCode::RepeatNullableBody)
+        Ok(())
     }
 
     fn check_class(&mut self, i: u32) -> Result<(), Error> {

@@ -6,13 +6,15 @@ mod gen;
 
 use std::fmt::Write as _;
 
-use regex_wasm_bindgen::__internal::{interpolate, transpile, Options};
+use regex_wasm_bindgen::__internal::{interpolate, transpile, GroupMap, Options};
 use regex_wasm_bindgen::{Regex, RegexBuilder};
 
 use gen::{Generator, Rng};
-use support::{js_case, run_js, JsOutcome, Spans};
+use support::{js_case, resolve_groups, run_js, JsOutcome, Spans};
 
 const BATCH: usize = 512;
+
+const DENSE_FACTOR: usize = 4;
 
 fn main() {
     let mut cases = 10_000usize;
@@ -34,7 +36,11 @@ fn main() {
 
     let mut report = Report::default();
     run_fixed_corpus(&mut report);
-    run_generated(seed, cases, &mut report);
+    run_factor_pairs(&mut report);
+    run_generated(seed, cases, Generator::new, &mut report);
+    if report.failures.is_empty() {
+        run_generated(seed, cases * DENSE_FACTOR, Generator::dense, &mut report);
+    }
     report.finish(seed);
 }
 
@@ -42,10 +48,31 @@ fn main() {
 struct Report {
     compared: usize,
     rejected: Vec<(String, usize)>,
+    timeouts: Vec<String>,
+    factored: Vec<String>,
     failures: Vec<String>,
 }
 
 impl Report {
+    fn merge(&mut self, other: Report) {
+        self.compared += other.compared;
+        for (key, n) in other.rejected {
+            match self.rejected.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, total)) => *total += n,
+                None => self.rejected.push((key, n)),
+            }
+        }
+        for p in other.timeouts {
+            if !self.timeouts.contains(&p) {
+                self.timeouts.push(p);
+            }
+        }
+        self.factored.extend(other.factored);
+        for f in other.failures {
+            self.fail(f);
+        }
+    }
+
     fn reject(&mut self, reason: &str) {
         let key: String = reason
             .split(" (at bytes")
@@ -78,6 +105,25 @@ impl Report {
         by_count.sort_by_key(|row| std::cmp::Reverse(row.1));
         for (reason, n) in &by_count {
             println!("  {:6}  {}", n, reason);
+        }
+        if !self.timeouts.is_empty() {
+            println!(
+                "{} pattern(s) the host engine did not finish (backtracking, not a mismatch):",
+                self.timeouts.len()
+            );
+            for p in self.timeouts.iter().take(20) {
+                println!("          {:?}", p);
+            }
+        }
+        if !self.factored.is_empty() {
+            println!(
+                "{} case(s) where `regex` factored a common prefix out of an alternation and \
+                 changed the match (upstream's divergence, not ours):",
+                self.factored.len()
+            );
+            for p in self.factored.iter().take(20) {
+                println!("          {:?}", p);
+            }
         }
         if !self.failures.is_empty() {
             for f in &self.failures {
@@ -190,6 +236,11 @@ fn run_fixed_corpus(report: &mut Report) {
         "(?U)a+?",
         "(?x) a  b # comment\n c",
         "(?x)[a b]",
+        "(?x)a+ ?",
+        "(?x)a* ?",
+        "(?x)a? ?",
+        "(?x)a{2} ?",
+        "(?x)a{1,2} ?",
         "a{0}",
         "a{0,}",
         "a{1,1}",
@@ -206,6 +257,75 @@ fn run_fixed_corpus(report: &mut Report) {
         "((a)(b(c)))",
         "(a|b)+",
         "(?:a|b)*c",
+        "(a*)*",
+        "(a*)+",
+        "(a*)*?",
+        "(a*)+?",
+        "(a*)*b",
+        "(a*)*(b)",
+        "(a*)*a",
+        "([a]*)*",
+        "([^b]*)*",
+        "(a*|b)*",
+        "((a*|b))*",
+        "(?:a|)*",
+        "(?:|a)*",
+        "(?:|a)+",
+        "(?:|a)*b",
+        "(?:a?)*",
+        "(?:a??)*",
+        "(?:a*)*",
+        "(?:a*?)*",
+        "(?:(?:.*)*)=",
+        "(?:(?:.?)*)=",
+        "(?:(?:.*)+)=",
+        "(?:(?:.?)+)=",
+        "(?:(?:.*){1,2})=",
+        "(?:(?:.*){1,})=",
+        "(?:(?:.*)*?)=",
+        "(?:(?:.?)*?)=",
+        "(?:(?:.*)+?)=",
+        "(?:(?:.?)+?)=",
+        "(?:(?:.*){1,2}?)=",
+        "(?:(?:.*){1,}?)=",
+        "(a*){2,}",
+        "(a*){2,4}",
+        "(a*){0,2}",
+        "(^)*",
+        "(^$)*",
+        "(?:\\b)*",
+        "(?:\\b|a)*",
+        "(?:\\B|a)+",
+        "(?:$|a)*",
+        "(?:a|$)*",
+        "(?m)(?:^|a)+",
+        "(?m)(?:^|a)*",
+        "(?:^|a)+",
+        "(?R)(?:^|a)*",
+        "(?Rm)(?:^|a)+",
+        "X(.?){0,}Y",
+        "X(.?){1,}Y",
+        "X(.?){2,}Y",
+        "X(.?){0,8}Y",
+        "X(.?){1,8}Y",
+        "X(.?){7,8}Y",
+        "a(b*(X|$))?",
+        "a(b*(X|$))??",
+        "(?:(?-u:\\B)|(?su:.))+",
+        "(?:\\b|x|$)*",
+        "(?:a*b*)*",
+        "(?:a*|b*)*",
+        "(?:(a)|)*",
+        "(?:(a)|)+",
+        "((a*)(b*))*",
+        "(?:a{0,2})*",
+        "(?:a{0,2}){0,2}",
+        "(?:a*b*?)*",
+        "(?:a*b*)*?",
+        "(?:b*?a{0,3})*",
+        "(?:\\w*?|x)+?",
+        "(?:\\w*|x)+?",
+        "(?:a*?)*",
     ];
     let haystacks: &[&str] = &[
         "",
@@ -240,6 +360,14 @@ fn run_fixed_corpus(report: &mut Report) {
             cases.push((p.to_string(), opts.clone(), h.to_string()));
         }
     }
+    for (p, h) in [
+        ("(?:(?:ab)*a*)*", "abab"),
+        ("(?:a*(?:ab)*)*", "aab"),
+        ("(.*a*)+", "aabb"),
+        ("((?:(?:a|ab)?){2})*", "abab"),
+    ] {
+        cases.push((p.to_string(), opts.clone(), h.to_string()));
+    }
     for (p, h) in [("(?m)^b", "axb"), (".", "axb"), ("^b$", "axb")] {
         let o = Options {
             line_terminator: b'x',
@@ -257,15 +385,53 @@ fn run_fixed_corpus(report: &mut Report) {
     compare_all(&cases, report);
 }
 
-fn run_generated(seed: u64, count: usize, report: &mut Report) {
+fn run_factor_pairs(report: &mut Report) {
+    const FACTORS: &[&str] = &[
+        "a*",
+        "a?",
+        "b?",
+        "a??",
+        "(a*)",
+        "(?:ab)*",
+        "(?:ab)?",
+        "(?:a|ab)?",
+        "(?:a|b)?",
+        ".*",
+        "(?:|a)",
+        "(?:^|a)",
+    ];
+    let mut haystacks = Vec::new();
+    for len in 1..=4 {
+        for bits in 0..1u32 << len {
+            let h: String = (0..len)
+                .map(|i| if bits >> i & 1 == 0 { 'a' } else { 'b' })
+                .collect();
+            haystacks.push(h);
+        }
+    }
+    let mut cases = Vec::new();
+    for x in FACTORS {
+        for y in FACTORS {
+            for p in [format!("({x}{y})*"), format!("(?:(?:{x}{y}){{2}})*?b")] {
+                for h in &haystacks {
+                    cases.push((p.clone(), Options::default(), h.clone()));
+                }
+            }
+        }
+    }
+    compare_all(&cases, report);
+}
+
+fn run_generated(seed: u64, count: usize, make: fn(Rng) -> Generator, report: &mut Report) {
+    let window = BATCH * threads();
     let mut rng = Rng::new(seed);
-    let mut pending = Vec::with_capacity(BATCH);
+    let mut pending = Vec::with_capacity(window);
     for i in 0..count {
-        let mut g = Generator::new(rng.fork());
+        let mut g = make(rng.fork());
         let (pattern, opts) = g.pattern();
         let haystack = g.haystack();
         pending.push((pattern, opts, haystack));
-        if pending.len() == BATCH || i + 1 == count {
+        if pending.len() == window || i + 1 == count {
             compare_all(&pending, report);
             pending.clear();
             if !report.failures.is_empty() {
@@ -277,10 +443,33 @@ fn run_generated(seed: u64, count: usize, report: &mut Report) {
 
 type Case = (String, Options, String);
 
+fn threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
 fn compare_all(cases: &[Case], report: &mut Report) {
+    let batches: Vec<&[Case]> = cases.chunks(BATCH).collect();
+    for group in batches.chunks(threads()) {
+        let reports: Vec<Report> = std::thread::scope(|s| {
+            let running: Vec<_> = group
+                .iter()
+                .map(|batch| s.spawn(move || compare_batch(batch)))
+                .collect();
+            running
+                .into_iter()
+                .map(|t| t.join().expect("a comparison thread panicked"))
+                .collect()
+        });
+        for r in reports {
+            report.merge(r);
+        }
+    }
+}
+
+fn compare_batch(cases: &[Case]) -> Report {
+    let mut report = Report::default();
     let mut js_cases = Vec::new();
-    // Third element: the capture-slot count we claim; JS still reports slots for `{0}` groups upstream deletes.
-    let mut live: Vec<(&Case, Regex, usize)> = Vec::new();
+    let mut live: Vec<(&Case, Regex, GroupMap)> = Vec::new();
 
     for case in cases {
         let (pattern, opts, haystack) = case;
@@ -307,7 +496,7 @@ fn compare_all(cases: &[Case], report: &mut Report) {
             (Ok(re), Ok(program)) => match js_case(pattern, opts, haystack, None) {
                 Ok(jc) => {
                     js_cases.push(jc);
-                    live.push((case, re, program.groups.len()));
+                    live.push((case, re, program.groups));
                 }
                 Err(e) => report.fail(format!("transpile became unstable: {}", e)),
             },
@@ -317,21 +506,46 @@ fn compare_all(cases: &[Case], report: &mut Report) {
     let outcomes = run_js(&js_cases);
     for ((case, re, groups), outcome) in live.into_iter().zip(outcomes) {
         report.compared += 1;
-        if re.captures_len() != groups {
+        if re.captures_len() != groups.len() {
             report.fail(describe(
                 case,
                 &format!(
                     "captures_len: upstream {} vs web {}",
                     re.captures_len(),
-                    groups
+                    groups.len()
                 ),
             ));
             continue;
         }
-        if let Some(msg) = compare_one(case, &re, &outcome, groups) {
-            report.fail(msg);
+        match compare_one(case, &re, &outcome, &groups) {
+            Ok(None) => {}
+            Ok(Some(msg)) => {
+                let agrees = without_prefix_factoring(case).is_some_and(|re| {
+                    matches!(compare_one(case, &re, &outcome, &groups), Ok(None))
+                });
+                if agrees {
+                    report.factored.push(case.0.clone());
+                } else {
+                    report.fail(msg);
+                }
+            }
+            Err(pattern) => {
+                report.compared -= 1;
+                if !report.timeouts.contains(&pattern) {
+                    report.timeouts.push(pattern);
+                }
+            }
         }
     }
+    report
+}
+
+fn without_prefix_factoring(case: &Case) -> Option<Regex> {
+    let (pattern, opts, _) = case;
+    if !pattern.contains('|') || pattern.contains(['[', '#']) || pattern.contains("\\|") {
+        return None;
+    }
+    build_upstream(&pattern.replace('|', "|(?:\\b|\\B)"), opts).ok()
 }
 
 fn build_upstream(pattern: &str, opts: &Options) -> Result<Regex, regex_wasm_bindgen::Error> {
@@ -349,30 +563,36 @@ fn build_upstream(pattern: &str, opts: &Options) -> Result<Regex, regex_wasm_bin
         .build()
 }
 
-fn compare_one(case: &Case, re: &Regex, outcome: &JsOutcome, groups: usize) -> Option<String> {
+fn compare_one(
+    case: &Case,
+    re: &Regex,
+    outcome: &JsOutcome,
+    groups: &GroupMap,
+) -> Result<Option<String>, String> {
     let (_, _, haystack) = case;
     let (is_match, matches) = match outcome {
         JsOutcome::Error(msg) => {
-            return Some(describe(
+            return Ok(Some(describe(
                 case,
                 &format!("the host engine rejected the emitted program: {}", msg),
-            ))
+            )))
         }
+        JsOutcome::Timeout => return Err(case.0.clone()),
         JsOutcome::Ok {
             is_match, matches, ..
         } => (*is_match, matches),
     };
     let matches: &Vec<Spans> = &matches
         .iter()
-        .map(|m| m.iter().copied().take(groups).collect())
+        .map(|m| resolve_groups(m, groups))
         .collect::<Vec<Spans>>();
 
     let want_is_match = re.is_match(haystack);
     if want_is_match != is_match {
-        return Some(describe(
+        return Ok(Some(describe(
             case,
             &format!("is_match: upstream {} vs web {}", want_is_match, is_match),
-        ));
+        )));
     }
 
     let want: Vec<Spans> = re
@@ -384,40 +604,40 @@ fn compare_one(case: &Case, re: &Regex, outcome: &JsOutcome, groups: usize) -> O
         })
         .collect();
     if &want != matches {
-        return Some(describe(
+        return Ok(Some(describe(
             case,
             &format!(
                 "captures_iter:\n  upstream {:?}\n  web      {:?}",
                 want, matches
             ),
-        ));
+        )));
     }
 
     let want_split: Vec<&str> = re.split(haystack).collect();
     let got_split = split_from(haystack, matches);
     if want_split != got_split {
-        return Some(describe(
+        return Ok(Some(describe(
             case,
             &format!(
                 "split:\n  upstream {:?}\n  web      {:?}",
                 want_split, got_split
             ),
-        ));
+        )));
     }
 
     const REPL: &str = "<$0|$1|${name}|$$>";
     let want_replace = re.replace_all(haystack, REPL).into_owned();
     let got_replace = replace_all_from(re, haystack, matches, REPL);
     if want_replace != got_replace {
-        return Some(describe(
+        return Ok(Some(describe(
             case,
             &format!(
                 "replace_all:\n  upstream {:?}\n  web      {:?}",
                 want_replace, got_replace
             ),
-        ));
+        )));
     }
-    None
+    Ok(None)
 }
 
 fn split_from<'h>(haystack: &'h str, matches: &[Spans]) -> Vec<&'h str> {

@@ -350,6 +350,109 @@ flags:   dgv
 groups:  [None, None, None]
 static:  Some(1)
 
+pattern: "(a*)*"
+source:  (?:(?:(a+))+|()|)
+flags:   dgv
+groups:  [None, None]
+js:      [[0], [1, 2]]
+static:  None
+
+pattern: "(a*)+"
+source:  (?:(?:(a+))+|())
+flags:   dgv
+groups:  [None, None]
+js:      [[0], [1, 2]]
+static:  Some(1)
+
+pattern: "(a*)*?"
+source:  (?:|(?:(a+))+?|())
+flags:   dgv
+groups:  [None, None]
+js:      [[0], [1, 2]]
+static:  None
+
+pattern: "(a*){2,}"
+source:  (a*)(?:(?:(a+))+|())
+flags:   dgv
+groups:  [None, None]
+js:      [[0], [2, 3, 1]]
+static:  Some(1)
+
+pattern: "(?:|a)*"
+source:  (?:(?:)|(?:(?:a))+|)
+flags:   dgv
+groups:  [None]
+static:  Some(0)
+
+pattern: "(?:a|)*"
+source:  (?:(?:(?:a))+|(?:)|)
+flags:   dgv
+groups:  [None]
+static:  Some(0)
+
+pattern: "(a*|b)*"
+source:  (?:(a+)(?:(a+)|(b))*|()|(b)(?:(a+)|(b))*|)
+flags:   dgv
+groups:  [None, None]
+js:      [[0], [2, 3, 1, 4, 6, 7, 5]]
+static:  None
+
+pattern: "(^)*"
+source:  (?:(^)|)
+flags:   dgv
+groups:  [None, None]
+static:  None
+
+pattern: "(^$)*"
+source:  (?:(^$)|)
+flags:   dgv
+groups:  [None, None]
+static:  None
+
+pattern: "X(.?){0,3}Y"
+source:  X(?:([^\u{A}]?)(?:([^\u{A}]?)(?:([^\u{A}]?)|)|)|)Y
+flags:   dgv
+groups:  [None, None]
+js:      [[0], [3, 2, 1]]
+static:  None
+
+pattern: "X(.?){2,3}Y"
+source:  X([^\u{A}]?)([^\u{A}]?)(?:([^\u{A}]?)|)Y
+flags:   dgv
+groups:  [None, None]
+js:      [[0], [3, 2, 1]]
+static:  Some(1)
+
+pattern: "a(b*(X|$))?"
+source:  a(?:(b*(X|$))|)
+flags:   dgv
+groups:  [None, None, None]
+static:  None
+
+pattern: "(?m)(?:^|a)+"
+source:  (?:(?:(?:^|(?<=\u{A})))|(?:(?:a))+)
+flags:   dgv
+groups:  [None]
+static:  Some(0)
+
+pattern: "(?:(?:.*)*)="
+source:  (?:(?:(?:(?:[^\u{A}]+))+|(?:)|))\u{3D}
+flags:   dgv
+groups:  [None]
+static:  Some(0)
+
+pattern: "(?:a*b*?)*"
+error:   unsupported on web backend: a repetition whose body prefers to match the empty string before consuming is not supported (the loop can end mid-iteration, which no JavaScript quantifier expresses) (at bytes 0..10 of `(?:a*b*?)*`); see SUPPORT.md
+
+pattern: "(?:.*a*)+"
+error:   unsupported on web backend: a repetition whose body has a variable-width part before an optional one is not supported (it could match differently) (at bytes 0..9 of `(?:.*a*)+`); see SUPPORT.md
+
+pattern: "(?:(?:a|b)?c*)*"
+source:  (?:(?:(?:(?:a|b)c+)|(?:(?:a|b))|(?:c+))+|(?:)|)
+flags:   dgv
+groups:  [None]
+static:  Some(0)
+
 pattern: "(?i)abc"
 source:  abc
 flags:   dgvi

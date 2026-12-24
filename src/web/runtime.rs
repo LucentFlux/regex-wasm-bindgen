@@ -92,6 +92,7 @@ fn exec_at(
     text: &JsString,
     map: &mut OffsetMap<'_>,
     len_utf16: usize,
+    groups: &GroupMap,
     ngroups: usize,
     start_utf16: usize,
 ) -> Option<(usize, usize, Spans)> {
@@ -114,7 +115,10 @@ fn exec_at(
         let mut raw: Vec<Option<(usize, usize)>> = Vec::with_capacity(ngroups);
         let mut points: Vec<usize> = Vec::with_capacity(ngroups * 2);
         for g in 0..ngroups {
-            let pair = bindings::index_pair(&indices, g as u32);
+            let pair = groups
+                .candidates(g)
+                .iter()
+                .find_map(|&j| bindings::index_pair(&indices, j));
             if let Some((gs, ge)) = pair {
                 points.push(gs);
                 points.push(ge);
@@ -177,15 +181,15 @@ impl<'h> Searcher<'h> {
         self.map.haystack()
     }
 
-    pub fn next(&mut self, re: &CheckedRegExp) -> Option<Spans> {
+    pub fn next(&mut self, re: &CheckedRegExp, groups: &GroupMap) -> Option<Spans> {
         if self.done {
             return None;
         }
-        let (mut s, mut e, mut spans) = self.step(re, self.start)?;
+        let (mut s, mut e, mut spans) = self.step(re, groups, self.start)?;
         // When an empty match lands at the previous end, advance one full Unicode char (1 or 2 UTF-16 units).
         if s == e && self.last_end == Some(e) {
             let step = utf16_char_len_at(self.map.haystack(), s);
-            let (s2, e2, spans2) = self.step(re, s + step)?;
+            let (s2, e2, spans2) = self.step(re, groups, s + step)?;
             s = s2;
             e = e2;
             spans = spans2;
@@ -196,12 +200,18 @@ impl<'h> Searcher<'h> {
         Some(spans)
     }
 
-    fn step(&mut self, re: &CheckedRegExp, at: usize) -> Option<(usize, usize, Spans)> {
+    fn step(
+        &mut self,
+        re: &CheckedRegExp,
+        groups: &GroupMap,
+        at: usize,
+    ) -> Option<(usize, usize, Spans)> {
         match exec_at(
             re,
             &self.text,
             &mut self.map,
             self.len_utf16,
+            groups,
             self.ngroups,
             at,
         ) {
@@ -227,6 +237,7 @@ pub fn search_at(
     re: &CheckedRegExp,
     haystack: &str,
     start: usize,
+    groups: &GroupMap,
     ngroups: usize,
 ) -> Option<Spans> {
     if start > haystack.len() {
@@ -237,7 +248,7 @@ pub fn search_at(
     let mut map = OffsetMap::new(haystack);
     let start_utf16 = map.to_utf16(start);
     map.reset();
-    exec_at(re, &text, &mut map, len_utf16, ngroups, start_utf16).map(|(_, _, spans)| spans)
+    exec_at(re, &text, &mut map, len_utf16, groups, ngroups, start_utf16).map(|(_, _, spans)| spans)
 }
 
 pub fn boxed(s: &str) -> Box<str> {

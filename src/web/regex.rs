@@ -42,7 +42,7 @@ impl Regex {
     fn search(&self, haystack: &str, start: usize, groups: usize) -> Option<Spans> {
         runtime::check_start(haystack, start);
         runtime::with_regexp(&self.shared, |re| {
-            runtime::search_at(re, haystack, start, groups)
+            runtime::search_at(re, haystack, start, &self.shared.groups, groups)
         })
         .expect("the pattern compiled successfully in Regex::new")
     }
@@ -52,7 +52,7 @@ impl Regex {
     }
 
     fn advance(&self, it: &mut Searcher<'_>) -> Option<Spans> {
-        runtime::with_regexp(&self.shared, |re| it.next(re))
+        runtime::with_regexp(&self.shared, |re| it.next(re, &self.shared.groups))
             .expect("the pattern compiled successfully in Regex::new")
     }
 

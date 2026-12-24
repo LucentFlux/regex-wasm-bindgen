@@ -241,7 +241,7 @@ impl<'p> Parser<'p> {
             };
             self.enter(self.span_here())?;
             self.bump();
-            let greedy = self.parse_greedy(flags);
+            let greedy = self.parse_greedy(flags, false);
             let node = self
                 .node(kind, flags, self.span_from(start))
                 .info(if greedy { GREEDY } else { 0 });
@@ -250,8 +250,10 @@ impl<'p> Parser<'p> {
         Ok(())
     }
 
-    fn parse_greedy(&mut self, flags: &Flags) -> bool {
-        self.skip_space(flags);
+    fn parse_greedy(&mut self, flags: &Flags, skip_space: bool) -> bool {
+        if skip_space {
+            self.skip_space(flags);
+        }
         let mut greedy = true;
         if self.peek() == Some('?') {
             self.bump();
@@ -297,7 +299,7 @@ impl<'p> Parser<'p> {
                 return self.err(self.span_from(start), ErrorCode::RepetitionCountOutOfOrder);
             }
         }
-        let greedy = self.parse_greedy(flags);
+        let greedy = self.parse_greedy(flags, true);
         let node = self
             .node(NodeKind::Range, flags, self.span_from(start))
             .a(min)
