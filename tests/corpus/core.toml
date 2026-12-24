@@ -1,31 +1,3 @@
-# Conformance corpus (DESIGN.md 9.2 / 9.3).
-#
-# One declarative file, two legs. The native leg runs it against the *real*
-# `regex` crate, which machine-checks every `matches` value below -- so these
-# expectations cannot drift from upstream reality even though they are
-# hand-written. The web leg runs the same file against this crate compiled to
-# wasm and executed under Node. Together they prove
-# `us-on-web == upstream-on-native`, byte offsets included.
-#
-# Format (a small hand-parsed subset of TOML, so neither leg needs a dependency):
-#
-#   [[test]]
-#   name    = "unique-name"
-#   pattern = 'regex'
-#   haystack = 'text'
-#   matches = [[start, end], ...]        # whole-match spans, UTF-8 byte offsets
-#   captures = [[[s,e], [s,e]], ...]     # optional; -1,-1 means "did not participate"
-#   split = ["a", "b"]                   # optional
-#   replace_all = ["$0!", "result"]      # optional: [replacement, expected]
-#   case_insensitive = true              # optional builder knobs
-#   multi_line / dot_matches_new_line / swap_greed / ignore_whitespace = true
-#   unicode = false
-#   crlf = true
-#   octal = true
-#   line_terminator = 120                # a byte value
-
-# --------------------------------------------------------------- empty match
-
 [[test]]
 name = "empty-pattern"
 pattern = ''
@@ -55,8 +27,6 @@ name = "empty-match-astral"
 pattern = 'x*'
 haystack = 'a😀b'
 matches = [[0, 0], [1, 1], [5, 5], [6, 6]]
-
-# ---------------------------------------------------------------- anchors
 
 [[test]]
 name = "multiline-caret"
@@ -102,8 +72,6 @@ haystack = 'axb'
 line_terminator = 120
 matches = [[0, 1], [2, 3]]
 
-# -------------------------------------------------------------------- dot
-
 [[test]]
 name = "dot-excludes-only-lf"
 pattern = '.'
@@ -121,8 +89,6 @@ name = "dot-crlf"
 pattern = '(?R).'
 haystack = "a\rb\nc"
 matches = [[0, 1], [2, 3], [4, 5]]
-
-# --------------------------------------------------------- word boundaries
 
 [[test]]
 name = "word-boundary-non-ascii"
@@ -172,8 +138,6 @@ pattern = '\B'
 haystack = 'a😀b'
 matches = []
 
-# ------------------------------------------------------------ perl classes
-
 [[test]]
 name = "digit-is-unicode"
 pattern = '\d'
@@ -204,8 +168,6 @@ pattern = '\W'
 haystack = 'a-b'
 matches = [[1, 2]]
 
-# ------------------------------------------------------------ posix classes
-
 [[test]]
 name = "posix-alpha"
 pattern = '[[:alpha:]]+'
@@ -223,8 +185,6 @@ name = "posix-punct"
 pattern = '[[:punct:]]+'
 haystack = 'a!?b'
 matches = [[1, 3]]
-
-# ------------------------------------------------------- class set algebra
 
 [[test]]
 name = "class-intersection"
@@ -267,8 +227,6 @@ name = "class-negated-nested"
 pattern = '[^[a-y]]'
 haystack = 'axz'
 matches = [[2, 3]]
-
-# -------------------------------------------------------------- properties
 
 [[test]]
 name = "prop-script"
@@ -323,8 +281,6 @@ name = "prop-digit-alias"
 pattern = '\p{digit}+'
 haystack = 'a12'
 matches = [[1, 3]]
-
-# ------------------------------------------------------------ case folding
 
 [[test]]
 name = "uniform-fold-kelvin"
@@ -406,8 +362,6 @@ case_insensitive = true
 unicode = false
 matches = [[0, 1], [2, 3]]
 
-# --------------------------------------------------------------- captures
-
 [[test]]
 name = "captures-basic"
 pattern = '(\w+)\s+(\w+)'
@@ -450,8 +404,6 @@ haystack = 'b'
 matches = [[0, 1]]
 captures = [[[0, 1], [-1, -1], [0, 1]]]
 
-# ------------------------------------------------------------ split/replace
-
 [[test]]
 name = "split-basic"
 pattern = ','
@@ -473,7 +425,6 @@ haystack = 'abc'
 matches = [[0, 0], [1, 1], [2, 2], [3, 3]]
 split = ["", "a", "b", "c", ""]
 
-# `splitn` at a limit at or above the piece count used to re-emit the tail.
 [[test]]
 name = "splitn-limit-above-piece-count"
 pattern = ','
@@ -577,8 +528,6 @@ matches = [[0, 1]]
 captures = [[[0, 1], [0, 1]]]
 replace_all = ["${1}b", "ab"]
 
-# ------------------------------------------------------ escapes and octal
-
 [[test]]
 name = "hex-escapes"
 pattern = '\x41\x{42}\u{43}'
@@ -603,8 +552,6 @@ pattern = '\101'
 haystack = 'A'
 octal = true
 matches = [[0, 1]]
-
-# ------------------------------------------------------------------ flags
 
 [[test]]
 name = "ignore-whitespace"
@@ -647,8 +594,6 @@ name = "flag-scope-ends-at-group"
 pattern = '(?:a(?i)b)|c'
 haystack = 'C'
 matches = []
-
-# ------------------------------------------------------------- repetition
 
 [[test]]
 name = "counted-repetition"

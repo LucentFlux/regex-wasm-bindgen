@@ -1,28 +1,14 @@
 #!/usr/bin/env bash
-# Builds `ci/size-probe` against this crate's web backend and against upstream
-# `regex` -- the same program the size report measures -- and times both under
-# Node. Speed is the accepted cost of the size win (README "Speed"); this
-# measures the cost on every PR instead of leaving it folklore.
-#
-# Writes a table to $GITHUB_STEP_SUMMARY when running in Actions, stdout
-# otherwise. Advisory: the numbers inform review, nothing here gates on them.
-# What *does* fail is the two engines disagreeing on the workload's checksum,
-# because then the timings are of two different computations.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/size-probe"
 
-# Seed the probe's gitignored lockfile from the root Cargo.lock so it stays on
-# the same `wasm-bindgen` version that CI installs (`wasm-bindgen-cli` requires
-# an exact version match) rather than drifting to newer crates.io releases.
+# Seeded from the root lockfile so the probe's `wasm-bindgen` matches the pinned `wasm-bindgen-cli`.
 cp "$here/../Cargo.lock" Cargo.lock
 
 TARGET=wasm32-unknown-unknown
 
-# The same pipeline as the size report -- cargo build, wasm-bindgen, wasm-opt
-# -Oz -- so what is timed is the binary a user would actually ship, plus the
-# `bench` feature for the haystack-handoff export the runner needs.
 build() {
     local features="$1" outdir="$2"
     cargo build --release --target "$TARGET" --no-default-features \
@@ -38,8 +24,6 @@ build() {
     fi
 }
 
-# Unlike the size report there is no degraded mode: the web backend cannot run
-# without the wasm-bindgen glue, and the whole point is to run it.
 for tool in wasm-bindgen node; do
     command -v "$tool" >/dev/null 2>&1 || {
         echo "error: $tool is required to run the benchmark" >&2

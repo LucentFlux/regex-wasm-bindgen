@@ -1,10 +1,3 @@
-//! API-parity test (DESIGN.md 11, M5).
-//!
-//! Exercises every public item this crate promises, and compiles on *both*
-//! backends: on the host it type-checks against the real `regex` re-export, on
-//! `wasm32-unknown-unknown` against the hand-written web backend. A signature
-//! that drifts on one side stops compiling.
-
 use std::borrow::Cow;
 
 use regex_wasm_bindgen::{
@@ -32,15 +25,12 @@ fn trait_impls() {
     assert_debug::<CaptureLocations>();
     assert_debug::<SetMatches>();
 
-    // `Display`, `FromStr` and `std::error::Error`.
     let re: Regex = "a+".parse().unwrap();
     assert_eq!(format!("{}", re), "a+");
-    // Built at runtime so the `invalid_regex` lint does not flag a pattern
-    // that is deliberately malformed.
+    // Avoid the `invalid_regex` lint on an intentionally malformed pattern.
     let bad = String::from("(");
     let err: Error = Regex::new(&bad).unwrap_err();
-    // Upstream only implements `std::error::Error` when its `std` feature is on,
-    // and this crate forwards that feature, so the bound is gated the same way.
+    // Upstream only implements `std::error::Error` with the `std` feature.
     #[cfg(feature = "std")]
     {
         let _: &dyn std::error::Error = &err;
@@ -74,9 +64,6 @@ fn regex_surface() {
     let _: std::ops::Range<usize> = m.into();
 
     assert!(re.find_at(haystack, 9).is_some());
-    // `shortest_match` is the one knowingly inexact method: upstream may report
-    // an earlier end offset than the leftmost-first match, so only its
-    // presence is comparable across backends (SUPPORT.md).
     assert!(re.shortest_match(haystack).is_some());
     assert!(re.shortest_match_at(haystack, 9).is_some());
     assert_eq!(re.shortest_match("nothing here"), None);
@@ -128,7 +115,6 @@ fn split_and_replace() {
     assert_eq!(re.replace_all("a1 b2", "$2$1"), "1a 2b");
     assert_eq!(re.replacen("a1 b2", 1, "$2$1"), "1a b2");
 
-    // Every `Replacer` impl.
     assert_eq!(re.replace_all("a1", NoExpand("$2")), "$2");
     assert_eq!(re.replace_all("a1", "x"), "x");
     assert_eq!(re.replace_all("a1", String::from("x")), "x");
@@ -144,7 +130,6 @@ fn split_and_replace() {
     let by_ref: ReplacerRef<'_, _> = rep.by_ref();
     assert_eq!(re.replace_all("a1", by_ref), "A");
 
-    // Borrowed when nothing matches.
     let out: Cow<'_, str> = re.replace_all("nothing", "x");
     assert!(matches!(out, Cow::Borrowed(_)));
 }
@@ -220,7 +205,6 @@ fn free_functions() {
     assert_eq!(escape("a.b"), r"a\.b");
 }
 
-/// `Replacer` must be usable as a bound, not just through the blanket impls.
 fn _replacer_bound<R: Replacer>(re: &Regex, haystack: &str, rep: R) -> String {
     re.replace_all(haystack, rep).into_owned()
 }

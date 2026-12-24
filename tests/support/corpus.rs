@@ -1,14 +1,7 @@
-//! Parser for `tests/corpus/*.toml`.
-//!
-//! A deliberately small hand-rolled subset (arrays, strings, ints, bools) so the
-//! corpus needs no dev-dependency and can be `include_str!`d into the wasm test
-//! binary as easily as read on the host.
-
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
 
-/// One match, as capture-group spans.
 pub type Spans = Vec<Option<(usize, usize)>>;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -48,7 +41,6 @@ impl Value {
         }
     }
 
-    /// `[start, end]`, where `[-1, -1]` means "did not participate".
     pub fn as_span(&self) -> Option<(usize, usize)> {
         let pair = self.as_array();
         let (s, e) = (pair[0].as_int(), pair[1].as_int());
@@ -147,7 +139,6 @@ fn parse_value(s: &str) -> Value {
     }
 }
 
-/// Splits on commas that are not inside a nested array or a string.
 fn split_top_level(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut depth = 0usize;

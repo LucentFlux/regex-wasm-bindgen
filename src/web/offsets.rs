@@ -1,18 +1,3 @@
-//! UTF-8 <-> UTF-16 offset mapping.
-//!
-//! `exec` reports UTF-16 code-unit indices; the public API promises UTF-8 byte
-//! offsets. Both scales increase monotonically along the string, so conversion
-//! is a forward scan with a cursor that never revisits earlier text within one
-//! operation -- and, for iteration, never within a whole iteration
-//! (DESIGN.md 6.2).
-//!
-//! This module has no JS dependencies, so it compiles (and is tested) on every
-//! target even though only the web backend uses it in anger.
-
-/// A monotonic cursor over one haystack.
-///
-/// Queries are expected to arrive in non-decreasing order; an out-of-order query
-/// still returns the right answer, it just costs a rescan from the start.
 #[derive(Debug)]
 pub struct OffsetMap<'h> {
     haystack: &'h str,
@@ -33,8 +18,6 @@ impl<'h> OffsetMap<'h> {
         self.haystack
     }
 
-    /// Restarts the scan. Iterators call this only when a search restarts
-    /// behind the cursor, which the execution algorithm never does.
     pub fn reset(&mut self) {
         self.utf8 = 0;
         self.utf16 = 0;
@@ -46,12 +29,7 @@ impl<'h> OffsetMap<'h> {
         }
         while self.utf16 < target {
             match self.haystack[self.utf8..].chars().next() {
-                None => {
-                    // Past the end: clamp rather than panic. A JS engine cannot
-                    // report an index beyond the string it was handed, so this
-                    // is unreachable in practice.
-                    break;
-                }
+                None => break,
                 Some(c) => {
                     self.utf8 += c.len_utf8();
                     self.utf16 += c.len_utf16();
@@ -75,25 +53,16 @@ impl<'h> OffsetMap<'h> {
         }
     }
 
-    /// Converts a UTF-16 code-unit index into a UTF-8 byte offset.
     pub fn to_utf8(&mut self, utf16: usize) -> usize {
         self.advance_to_utf16(utf16);
         self.utf8
     }
 
-    /// As `to_utf8`, but also reports whether the index actually landed on a
-    /// character boundary. It will not when it points between the two halves of
-    /// a surrogate pair -- a position the JS engine can scan to and `regex`
-    /// cannot, so the runtime has to notice and skip it.
     pub fn to_utf8_checked(&mut self, utf16: usize) -> (usize, bool) {
         self.advance_to_utf16(utf16);
         (self.utf8, self.utf16 == utf16)
     }
 
-    /// Converts a UTF-8 byte offset into a UTF-16 code-unit index.
-    ///
-    /// Panics if `utf8` is not a character boundary, matching the slice-index
-    /// panic a caller would get from upstream's `*_at` methods.
     pub fn to_utf16(&mut self, utf8: usize) -> usize {
         assert!(
             self.haystack.is_char_boundary(utf8),
@@ -105,13 +74,6 @@ impl<'h> OffsetMap<'h> {
     }
 }
 
-/// The number of UTF-16 code units in the character starting at `utf16` in
-/// `haystack`, or 1 at/after the end.
-///
-/// Used to step past an empty match by exactly one character, which is what
-/// upstream's iterators do (they step one *byte*, but the engine refuses to
-/// report empty matches inside a character, so the observable effect is the
-/// same).
 pub fn utf16_char_len_at(haystack: &str, utf16: usize) -> usize {
     let mut map = OffsetMap::new(haystack);
     let byte = map.to_utf8(utf16);
@@ -139,14 +101,13 @@ mod tests {
 
     #[test]
     fn multibyte_and_astral() {
-        // "é" is 2 bytes / 1 unit; "😀" is 4 bytes / 2 units.
         let h = "aé😀b";
         let mut m = OffsetMap::new(h);
         assert_eq!(m.to_utf8(0), 0);
-        assert_eq!(m.to_utf8(1), 1); // after 'a'
-        assert_eq!(m.to_utf8(2), 3); // after 'é'
-        assert_eq!(m.to_utf8(4), 7); // after the astral char
-        assert_eq!(m.to_utf8(5), 8); // after 'b'
+        assert_eq!(m.to_utf8(1), 1);
+        assert_eq!(m.to_utf8(2), 3);
+        assert_eq!(m.to_utf8(4), 7);
+        assert_eq!(m.to_utf8(5), 8);
 
         let mut m = OffsetMap::new(h);
         assert_eq!(m.to_utf16(0), 0);

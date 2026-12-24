@@ -1,11 +1,3 @@
-//! The compiled-handle registry and the execution loop.
-//!
-//! `regex::Regex: Send + Sync` is load-bearing -- `static`/`OnceLock`/
-//! `lazy_static` usage is everywhere -- and a cached `JsValue` is neither. So a
-//! `Regex` stores only `Send + Sync` data plus an id, and the actual `RegExp`
-//! object lives in a thread-local registry that compiles it on first use per
-//! thread (DESIGN.md 7.1).
-
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -19,8 +11,6 @@ use crate::syntax::GroupMap;
 use crate::web::bindings::{self, CheckedRegExp};
 use crate::web::error::Error;
 
-/// Everything a `Regex` needs that is `Send + Sync`. Clones share one `Arc`, so
-/// they also share the compiled handle.
 #[derive(Debug)]
 pub struct Shared {
     pub pattern: Box<str>,
@@ -38,25 +28,14 @@ pub fn next_id() -> u64 {
 }
 
 struct Entry {
-    /// Liveness has to be observable from any thread: `Drop` may well run on a
-    /// thread that never compiled this pattern, so a tombstone written by the
-    /// dropping thread would leak. A `Weak` needs no cross-thread signalling at
-    /// all -- each registry sweeps its own map and evicts what has died.
     owner: Weak<Shared>,
     re: CheckedRegExp,
 }
 
 thread_local! {
-    /// A flat list, most-recently-used first. This lookup runs on every search
-    /// step of every iterator, and an iterator hits the same entry every time,
-    /// so move-to-front makes the hot path a single comparison. A `BTreeMap`
-    /// would give O(log n) for a map that holds a handful of entries, at a
-    /// measured ~7 KiB of code -- a bad trade in a crate whose reason to exist
-    /// is binary size.
     static REGISTRY: RefCell<Vec<(u64, Entry)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Runs `f` with this thread's compiled `RegExp`, compiling it if needed.
 pub fn with_regexp<T>(
     shared: &Arc<Shared>,
     f: impl FnOnce(&CheckedRegExp) -> T,
@@ -70,10 +49,6 @@ pub fn with_regexp<T>(
             return Ok(f(&reg[0].1.re));
         }
         let re = compile(&shared.source, &shared.flags, &shared.pattern)?;
-        // Opportunistic sweep: entries whose owner has been dropped can go.
-        // Note this only fires when a *new* pattern is compiled on this thread,
-        // so a program that compiles everything up front and later drops it
-        // never reclaims -- bounded by the number of patterns it ever built.
         reg.retain(|(_, e)| e.owner.strong_count() > 0);
         reg.insert(
             0,
@@ -91,9 +66,6 @@ pub fn with_regexp<T>(
 
 pub fn compile(source: &str, flags: &str, pattern: &str) -> Result<CheckedRegExp, Error> {
     CheckedRegExp::new(source, flags).map_err(|err| {
-        // Assembled by hand: this is on the `Regex::new` path, so a `format!`
-        // here would pull `core::fmt` into every web binary (DESIGN.md 10, and
-        // `syntax::fmt`).
         let mut msg = String::from("the JavaScript engine rejected the program compiled from `");
         msg.push_str(pattern);
         msg.push_str("`.\n\nemitted source: /");
@@ -113,16 +85,8 @@ pub fn compile(source: &str, flags: &str, pattern: &str) -> Result<CheckedRegExp
     })
 }
 
-/// A match, as UTF-8 byte spans per capture group. Slot 0 is the whole match.
 pub type Spans = Vec<Option<(usize, usize)>>;
 
-/// Drives one search, in the UTF-16 world the engine works in.
-///
-/// `regex` scans character boundaries; JS scans code units, so a match that
-/// starts inside a surrogate pair is one upstream could never report. Skipping
-/// it and resuming at the next boundary reproduces upstream's scan order
-/// exactly, because JS scans upward: every boundary before the rejected index
-/// has already been tried.
 fn exec_at(
     re: &CheckedRegExp,
     text: &JsString,
@@ -141,17 +105,12 @@ fn exec_at(
         let indices = bindings::indices(&result)?;
         let (s, e) = bindings::index_pair(&indices, 0)?;
         let (_, on_boundary) = map.to_utf8_checked(s);
+        // JS scans UTF-16 code units and can match mid-surrogate-pair; skip and resume at `s + 1`.
         if !on_boundary {
             at = s + 1;
             continue;
         }
-        // Every offset this match mentions lies at or after the match start,
-        // and the shared cursor is already there -- so gathering the offsets,
-        // sorting them, and walking them in order resolves all of them in a
-        // single forward pass (DESIGN.md 6.2). Resolving group spans in
-        // *group* order instead would rewind the cursor whenever a later group
-        // starts earlier than an earlier one, making capture resolution
-        // O(groups x haystack) per match.
+        // Capture offsets aren't monotonic by group index; sort before mapping to keep `OffsetMap` single-pass.
         let mut raw: Vec<Option<(usize, usize)>> = Vec::with_capacity(ngroups);
         let mut points: Vec<usize> = Vec::with_capacity(ngroups * 2);
         for g in 0..ngroups {
@@ -162,9 +121,6 @@ fn exec_at(
             }
             raw.push(pair);
         }
-        // Insertion sort, and a linear lookup below: `points` holds at most
-        // two entries per capture group, so both beat pulling the standard
-        // sort and binary search into the binary.
         for i in 1..points.len() {
             let mut j = i;
             while j > 0 && points[j - 1] > points[j] {
@@ -191,12 +147,6 @@ fn exec_at(
     }
 }
 
-/// Iteration state shared by `find_iter`, `captures_iter`, `split` and
-/// `replace*`.
-///
-/// Mirrors upstream's rule exactly: search from the end of the previous match,
-/// and when an empty match lands where the previous one ended, step one
-/// character forward and search again (DESIGN.md 6.3).
 #[derive(Debug)]
 pub struct Searcher<'h> {
     text: JsString,
@@ -232,6 +182,7 @@ impl<'h> Searcher<'h> {
             return None;
         }
         let (mut s, mut e, mut spans) = self.step(re, self.start)?;
+        // When an empty match lands at the previous end, advance one full Unicode char (1 or 2 UTF-16 units).
         if s == e && self.last_end == Some(e) {
             let step = utf16_char_len_at(self.map.haystack(), s);
             let (s2, e2, spans2) = self.step(re, s + step)?;
@@ -263,7 +214,6 @@ impl<'h> Searcher<'h> {
     }
 }
 
-/// A single search starting at a UTF-8 byte offset.
 pub fn search_at(
     re: &CheckedRegExp,
     haystack: &str,
@@ -278,7 +228,6 @@ pub fn search_at(
     exec_at(re, &text, &mut map, len_utf16, ngroups, start_utf16).map(|(_, _, spans)| spans)
 }
 
-/// `String::from` for the pattern text, kept here so `regex.rs` reads cleanly.
 pub fn boxed(s: &str) -> Box<str> {
     String::from(s).into_boxed_str()
 }

@@ -1,55 +1,21 @@
 #!/usr/bin/env bash
-# Builds `ci/size-probe` twice -- against this crate's web backend and against
-# upstream `regex` -- and reports the `.wasm` sizes. Binary size is the reason
-# this crate exists, so it is measured on every PR rather than assumed
-# (DESIGN.md 10).
-#
-# Writes a table to $GITHUB_STEP_SUMMARY when running in Actions, stdout
-# otherwise. Non-blocking: the budget is a review gate, not a CI failure.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/size-probe"
 
-# Seed the probe's gitignored lockfile from the root Cargo.lock so it stays on
-# the same `wasm-bindgen` version that CI installs (`wasm-bindgen-cli` requires
-# an exact version match) rather than drifting to newer crates.io releases.
+# Seeded from the root lockfile so the probe's `wasm-bindgen` matches the pinned `wasm-bindgen-cli`.
 cp "$here/../Cargo.lock" Cargo.lock
 
 TARGET=wasm32-unknown-unknown
-# The design's target. Advisory: being over it is a review conversation.
 BUDGET_KIB=50
-# A hard ceiling that fails the job, so the number can only ever move down --
-# otherwise "over budget, non-blocking" quietly becomes a licence to grow.
-#
-# Enforced on the *total* web `.wasm`, not on the "added" column: how many bytes
-# the baseline build itself costs varies with the toolchain (measured: 5 KB on
-# one rustc, 16 KB on another), which moves "added" by ~11 KiB without anything
-# in this crate changing. The total moved by 0.5% across the same two.
 CEILING_KIB=83
 
-# Symbols whose presence means the formatting machinery is back in the binary.
-#
-# `core::fmt::write` is the root of it: every `format!`/`write!` reaches it, it
-# dispatches through `&dyn` vtables held in the indirect call table, and DCE is
-# structurally unable to remove it once one call site survives -- it costs ~8 KiB
-# of code plus several KiB of `.rodata` in format templates and Unicode tables.
-# Keeping it out is what the hand-written emitter and error renderer buy, so it
-# is asserted rather than hoped for. Both manglings, since `-Z symbol-mangling`
-# can pick either.
 FORBIDDEN_SYMBOLS=(4core3fmt5write "core::fmt::write")
 
-# Models the pipeline a user actually ships: cargo build, then `wasm-bindgen`
-# (which strips its own linking metadata -- worth ~170 KiB of custom sections
-# that never reach a browser), then `wasm-opt -Oz`.
-# Third argument, when non-empty, keeps the name section all the way through, so
-# the result can be attributed function by function. The code section comes out
-# the same size either way; only the names ride along.
 build() {
     local features="$1" out="$2" named="${3:-}"
-    # Expanded as ${keep[@]+"${keep[@]}"} below: bash before 4.4 -- which is
-    # what `/bin/bash` still is on macOS -- treats "${empty[@]}" as an unbound
-    # variable under `set -u`.
+    # `${keep[@]+"${keep[@]}"}` avoids unbound-variable errors on empty arrays in bash < 4.4 (macOS) under `set -u`.
     local keep=() opt=()
     if [ -n "$named" ]; then
         export CARGO_PROFILE_RELEASE_STRIP=none
@@ -77,10 +43,6 @@ build() {
     fi
 }
 
-# The size a browser actually downloads: production servers serve `.wasm`
-# brotli-encoded, so each build is also reported at brotli's maximum quality
-# (-q 11). Prefers the CLI; falls back to Node's built-in zlib bindings, which
-# wrap the same library and produce the same stream.
 brotli_size() {
     local file="$1"
     if command -v brotli >/dev/null 2>&1; then
@@ -99,7 +61,6 @@ EOF
     stat -c %s "$file.br"
 }
 
-# Where the bytes are, so an over-budget report says what to go and shrink.
 sections() {
     python3 - "$1" <<'EOF'
 import sys
@@ -123,13 +84,10 @@ EOF
 build baseline /tmp/probe-baseline.wasm
 build web /tmp/probe-web.wasm
 build upstream /tmp/probe-upstream.wasm
-# Same code, names retained: the attribution table and the `core::fmt` guard.
 build web /tmp/probe-web-named.wasm named
 
 symbols="$here/wasm-symbols.py"
 largest=$(python3 "$symbols" --top 10 /tmp/probe-web-named.wasm)
-# `--find` exits 0 when it finds *nothing*, so the success branch is the good
-# one -- the opposite of grep, and deliberately so: a clean binary is a pass.
 if forbidden=$(python3 "$symbols" --find "${FORBIDDEN_SYMBOLS[@]}" /tmp/probe-web-named.wasm); then
     fmt_status="\`core::fmt::write\` is absent, as intended."
 else
@@ -156,7 +114,6 @@ else
     base_br="" web_br="" upstream_br=""
 fi
 
-# A brotli cell, or n/a when no compressor was available.
 br_cell() {
     if [ -n "$1" ]; then printf '%s B' "$1"; else printf 'n/a'; fi
 }

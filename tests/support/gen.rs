@@ -1,17 +1,7 @@
-//! Seeded generator for random patterns, builder options and haystacks.
-//!
-//! It generates from the *supported* grammar (DESIGN.md 9.4) rather than from
-//! random bytes, so almost every case reaches the interesting comparison rather
-//! than dying at the parser. Haystacks are drawn from an adversarial alphabet:
-//! line terminators, fold-sensitive characters (`K` U+212A, `s` U+017F),
-//! combining marks, ZWJ and astral code points.
-
 #![allow(dead_code)]
 
 use regex_wasm_bindgen::__internal::{Flags, Options};
 
-/// xorshift64*, so a seed reproduces a run exactly and no dev-dependency is
-/// needed for randomness.
 pub struct Rng(u64);
 
 impl Rng {
@@ -49,13 +39,11 @@ impl Rng {
     }
 }
 
-/// Literals that are safe to drop into a pattern verbatim (nothing meta).
 const ASCII_LITERALS: &[&str] = &[
     "a", "b", "c", "x", "y", "z", "A", "B", "K", "S", "k", "s", "0", "1", "9", "_", " ", "@", "!",
     "%", "/", ",", ":", ";", "<", ">", "=", "'", "\"", "`",
 ];
 
-/// Escaped forms of characters that are meta in Rust patterns.
 const ESCAPED_LITERALS: &[&str] = &[
     "\\.",
     "\\*",
@@ -87,17 +75,17 @@ const ESCAPED_LITERALS: &[&str] = &[
 ];
 
 const NON_ASCII_LITERALS: &[&str] = &[
-    "\u{e9}",    // é
-    "\u{df}",    // ß
-    "\u{3c3}",   // σ
-    "\u{3a3}",   // Σ
-    "\u{17f}",   // ſ
-    "\u{212a}",  // KELVIN SIGN
-    "\u{2603}",  // ☃
-    "\u{1F600}", // 😀
-    "\u{301}",   // combining acute
-    "\u{200D}",  // ZWJ
-    "\u{30a2}",  // ア
+    "\u{e9}",
+    "\u{df}",
+    "\u{3c3}",
+    "\u{3a3}",
+    "\u{17f}",
+    "\u{212a}",
+    "\u{2603}",
+    "\u{1F600}",
+    "\u{301}",
+    "\u{200D}",
+    "\u{30a2}",
 ];
 
 const PERL_CLASSES: &[&str] = &["\\d", "\\D", "\\s", "\\S", "\\w", "\\W"];
@@ -195,7 +183,6 @@ pub struct Generator {
     rng: Rng,
     depth: u32,
     groups: u32,
-    /// True inside a `(?-u)` scope, where only ASCII may appear.
     ascii_only: bool,
     named: bool,
 }
@@ -220,8 +207,6 @@ impl Generator {
 
     fn options(&mut self) -> Options {
         let mut o = Options::default();
-        // Mostly defaults: builder knobs are interesting, but not so interesting
-        // that they should crowd out plain patterns.
         if self.rng.chance(3) {
             o.flags = Flags {
                 case_insensitive: self.rng.chance(3),
@@ -237,9 +222,6 @@ impl Generator {
             o.octal = true;
         }
         if self.rng.chance(20) {
-            // Only ASCII, and never a letter: a cased line terminator is a
-            // documented reason to fall off the uniform-`i` fast path, which we
-            // want to exercise, but not on every twentieth case.
             o.line_terminator = *self.rng.pick(b"\n\r\0;x");
         }
         o
@@ -264,9 +246,6 @@ impl Generator {
     }
 
     fn concat(&mut self) -> String {
-        // Rarely empty: an empty alternation branch makes everything around it
-        // nullable, and a fuzzer that produces them constantly spends its whole
-        // budget on the one shape the web backend rejects.
         let n = if self.rng.chance(8) {
             0
         } else {
@@ -343,7 +322,6 @@ impl Generator {
             }
         }
         if self.rng.chance(4) {
-            // Entering (or leaving) ASCII mode changes what may appear inside.
             if was_ascii {
                 on.push('u');
                 self.ascii_only = false;
@@ -400,7 +378,6 @@ impl Generator {
                 1 if !self.ascii_only => s.push_str(self.rng.pick_str(PROPERTIES)),
                 2 => s.push_str(self.rng.pick_str(POSIX_CLASSES)),
                 3 => {
-                    // A range whose endpoints are ordered by construction.
                     let (lo, hi) = *self.rng.pick(&[
                         ('a', 'f'),
                         ('a', 'z'),

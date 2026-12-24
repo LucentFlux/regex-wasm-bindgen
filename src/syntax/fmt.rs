@@ -1,17 +1,6 @@
-//! `format!`-free number rendering.
-//!
-//! `format!` is the most expensive dependency the web backend can take on for
-//! its size: every call reaches `core::fmt::write`, which dispatches through
-//! `&dyn` vtables held in the indirect call table, so `wasm-opt` cannot drop the
-//! `Formatter` machinery (or the `.rodata` that comes with it) once a single
-//! call site survives. Between them the emitter and the error renderer need
-//! exactly three numeric spellings, so they get them here instead.
-
 use alloc::string::String;
 
-/// Decimal, unpadded -- `{}` on a `usize`.
 pub fn push_dec(out: &mut String, mut v: usize) {
-    // 20 digits covers u64::MAX, so the buffer can never overflow.
     let mut buf = [0u8; 20];
     let mut n = 0;
     loop {
@@ -28,7 +17,6 @@ pub fn push_dec(out: &mut String, mut v: usize) {
     }
 }
 
-/// Uppercase hex, unpadded -- the `\u{HEX}` escapes the emitter writes.
 pub fn push_hex(out: &mut String, mut v: u32) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut buf = [0u8; 8];
@@ -47,7 +35,6 @@ pub fn push_hex(out: &mut String, mut v: u32) {
     }
 }
 
-/// Uppercase hex, zero-padded to four digits -- `{:04X}`, for `U+XXXX`.
 pub fn push_hex4(out: &mut String, v: u32) {
     let mut digits = 1;
     let mut rest = v;
