@@ -3,7 +3,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::syntax::analyze::{is_cased_char, range_is_cased, Analysis, CaseMode, GroupMap, Props};
-use crate::syntax::analyze::{CAPTURES, EMPTY, EMPTY_LAST, NULLABLE, SUCCEEDS};
+use crate::syntax::analyze::{CAPTURES, EMPTY, EMPTY_LAST, FIXED, NULLABLE, SUCCEEDS};
 use crate::syntax::error::{Error, ErrorCode};
 use crate::syntax::fmt::{push_dec, push_hex};
 use crate::syntax::options::Options;
@@ -395,8 +395,8 @@ impl<'a> Emitter<'a> {
         min: u32,
         steps: &mut Vec<Work>,
     ) -> Result<(), Error> {
-        let pieces = self.split(body)?;
         self.check_tail(body)?;
+        let pieces = self.split(body)?;
         let copies = min.saturating_sub(1);
         self.spend(copies as usize)?;
         steps.push(Work::Mark);
@@ -975,6 +975,31 @@ impl<'a> Emitter<'a> {
 // and they name each other -- and the tape nodes they stand for -- by index. A
 // piece that several alternatives share is therefore stored once.
 
+/// How far matches of a piece can reach. Ordered, so that a chain of factors is
+/// as loose as its loosest one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Width {
+    /// Every match is empty.
+    Empty,
+    /// Every match spans the same number of characters, not zero.
+    Fixed,
+    /// Matches can differ in length.
+    Variable,
+}
+
+impl Width {
+    /// The width of a node with these `analyze` properties.
+    fn of(props: u8) -> Width {
+        if props & EMPTY != 0 {
+            Width::Empty
+        } else if props & FIXED != 0 {
+            Width::Fixed
+        } else {
+            Width::Variable
+        }
+    }
+}
+
 /// One alternative of a repetition body.
 #[derive(Clone, Copy)]
 enum Piece {
@@ -1008,21 +1033,20 @@ struct Link {
     /// The factor to the left, or `NONE`.
     prev: u32,
     piece: u32,
-    /// Every factor up to and including this one only matches empty.
-    empty: bool,
+    /// The combined width of every factor up to and including this one.
+    width: Width,
 }
 
 #[derive(Default)]
 struct Pieces {
-    /// Each piece, and whether every match of it is empty.
-    items: Vec<(Piece, bool)>,
+    items: Vec<(Piece, Width)>,
     links: Vec<Link>,
     loops: Vec<u32>,
 }
 
 impl Pieces {
-    fn add(&mut self, piece: Piece, empty: bool) -> u32 {
-        self.items.push((piece, empty));
+    fn add(&mut self, piece: Piece, width: Width) -> u32 {
+        self.items.push((piece, width));
         self.items.len() as u32 - 1
     }
 
@@ -1033,16 +1057,22 @@ impl Pieces {
 
     /// Every match of this piece is empty.
     fn is_empty(&self, p: u32) -> bool {
-        self.items.get(p as usize).map_or(true, |x| x.1)
+        self.width(p) == Width::Empty
     }
 
-    fn chain_is_empty(&self, last: u32) -> bool {
-        self.links.get(last as usize).map_or(true, |l| l.empty)
+    fn width(&self, p: u32) -> Width {
+        self.items.get(p as usize).map_or(Width::Empty, |x| x.1)
+    }
+
+    fn chain_width(&self, last: u32) -> Width {
+        self.links
+            .get(last as usize)
+            .map_or(Width::Empty, |l| l.width)
     }
 
     fn link(&mut self, prev: u32, piece: u32) -> u32 {
-        let empty = self.chain_is_empty(prev) && self.is_empty(piece);
-        self.links.push(Link { prev, piece, empty });
+        let width = self.chain_width(prev).max(self.width(piece));
+        self.links.push(Link { prev, piece, width });
         self.links.len() as u32 - 1
     }
 
@@ -1050,8 +1080,8 @@ impl Pieces {
     fn concats(&mut self, chains: Vec<u32>) -> Vec<u32> {
         let mut out = Vec::with_capacity(chains.len());
         for last in chains {
-            let empty = self.chain_is_empty(last);
-            out.push(self.add(Piece::Concat(last), empty));
+            let width = self.chain_width(last);
+            out.push(self.add(Piece::Concat(last), width));
         }
         out
     }
@@ -1155,14 +1185,15 @@ impl Emitter<'_> {
         // Already pure: no split can make it purer, and this is where the
         // recursion stops for every subexpression that is not itself mixed.
         if props & NULLABLE == 0 || props & EMPTY != 0 {
-            return Ok(vec![self.pieces.add(Piece::Node(i), props & EMPTY != 0)]);
+            let width = Width::of(props);
+            return Ok(vec![self.pieces.add(Piece::Node(i), width)]);
         }
         match node.kind {
             NodeKind::Capture | NodeKind::NonCapturing => {
                 let mut out = self.split(tape.only_child(i))?;
                 for p in &mut out {
-                    let empty = self.pieces.is_empty(*p);
-                    *p = self.pieces.add(Piece::Group(i, *p), empty);
+                    let width = self.pieces.width(*p);
+                    *p = self.pieces.add(Piece::Group(i, *p), width);
                 }
                 Ok(out)
             }
@@ -1176,9 +1207,9 @@ impl Emitter<'_> {
                     }
                     return Ok(out);
                 }
-                // The preference-ordered distribution: the leftmost factor's
-                // choice is the outermost one, exactly as backtracking explores
-                // it.
+                // The leftmost factor's choice of piece is the outermost one,
+                // as it is for backtracking. `distribute` refuses the cases
+                // where a choice made *inside* a piece would matter too.
                 let mut acc = vec![NONE];
                 for c in children {
                     let next = self.split(c)?;
@@ -1193,7 +1224,22 @@ impl Emitter<'_> {
     }
 
     /// Every chain in `acc` extended by every piece in `next`.
+    ///
+    /// `X(p|q)` tries both `p` and `q` before `X` backtracks, while `Xp|Xq`
+    /// tries every way of matching `X` with `p` before it tries `q` at all. The
+    /// two agree when every match of `X` ends in the same place: what follows
+    /// then succeeds or fails the same way whichever of them came before it, so
+    /// only the first is ever used. A fixed width guarantees that; anything
+    /// else is refused, because `(?:.*a*)+` really does match differently once
+    /// split.
     fn distribute(&mut self, acc: &[u32], next: &[u32]) -> Result<Vec<u32>, Error> {
+        if next.len() > 1
+            && acc
+                .iter()
+                .any(|&x| self.pieces.chain_width(x) == Width::Variable)
+        {
+            return self.fill_err(ErrorCode::RepeatVariableWidth);
+        }
         self.spend(acc.len().saturating_mul(next.len()))?;
         let mut out = Vec::with_capacity(acc.len() * next.len());
         for &prefix in acc {
@@ -1211,7 +1257,13 @@ impl Emitter<'_> {
         if !self.props.has(body, NULLABLE) {
             // `min` is zero here: a non-nullable body with a positive minimum
             // makes the whole repetition non-nullable, which never gets split.
-            let mut out = vec![self.pieces.add(Piece::AtLeastOne(i), false)];
+            // `E?` with its minimum raised is just `E`; any other maximum leaves
+            // the count open.
+            let width = match max {
+                Some(1) => Width::of(self.props.get(body)),
+                _ => Width::Variable,
+            };
+            let mut out = vec![self.pieces.add(Piece::AtLeastOne(i), width)];
             self.add_empty(&mut out, greedy);
             return Ok(out);
         }
@@ -1222,7 +1274,7 @@ impl Emitter<'_> {
             Some(max) => {
                 // The optional copies, built innermost first: each wraps the
                 // last in `(?: E rest | )`.
-                let mut tail = vec![self.pieces.add(Piece::Empty, true)];
+                let mut tail = vec![self.pieces.add(Piece::Empty, Width::Empty)];
                 for _ in min..max {
                     let acc = self.distribute(&[NONE], &pieces)?;
                     let acc = self.distribute(&acc, &tail)?;
@@ -1245,7 +1297,7 @@ impl Emitter<'_> {
                     } else if !factored {
                         let first = self.pieces.link(NONE, p);
                         let last = self.pieces.link(first, tail);
-                        out.push(self.pieces.add(Piece::Concat(last), false));
+                        out.push(self.pieces.add(Piece::Concat(last), Width::Variable));
                     } else if !looped {
                         looped = true;
                         out.push(tail);
@@ -1271,7 +1323,7 @@ impl Emitter<'_> {
 
     /// Adds the zero-iterations alternative: last when greedy, first when lazy.
     fn add_empty(&mut self, out: &mut Vec<u32>, greedy: bool) {
-        let empty = self.pieces.add(Piece::Empty, true);
+        let empty = self.pieces.add(Piece::Empty, Width::Empty);
         out.insert(if greedy { out.len() } else { 0 }, empty);
     }
 
@@ -1291,7 +1343,7 @@ impl Emitter<'_> {
                 greedy,
                 plus,
             },
-            false,
+            Width::Variable,
         )
     }
 

@@ -74,10 +74,13 @@ impl GroupMap {
         self.len() == 0
     }
 
-    /// The JS groups Rust group `k` may live in, most-preferred first. A group
-    /// that survives to a match participates in exactly one of them; a group
-    /// upstream deleted along with a `{0}` repetition participates in none, and
-    /// reads as unset either way.
+    /// The JS groups Rust group `k` may live in, most-preferred first.
+    ///
+    /// Several can participate in one match -- both mandatory copies in
+    /// `X(.?){2,3}Y` always do -- which is why the order matters: the first one
+    /// that participated is the one upstream's last iteration would have
+    /// written. None may participate either, when the group is unset or upstream
+    /// deleted it along with a `{0}` repetition.
     pub fn candidates(&self, k: usize) -> &[u32] {
         // `get` rather than `[lo..hi]`: a slice range that is out of bounds
         // panics with a *formatted* message, which is what would drag
@@ -103,6 +106,12 @@ pub const CONDITIONAL: u8 = 1 << 4;
 /// decides whether a nullable repetition body can be rewritten at all
 /// (`emit::check_tail`).
 pub const EMPTY_LAST: u8 = 1 << 5;
+
+/// Do all of its matches span the same number of characters? Conservative: an
+/// alternation only counts when its branches are all empty or all [`ONE`].
+pub const FIXED: u8 = 1 << 6;
+/// Does every match of it span exactly one character? Implies [`FIXED`].
+pub const ONE: u8 = 1 << 7;
 
 pub struct Props(Vec<u8>);
 
@@ -183,11 +192,11 @@ fn fold(tape: &Tape) -> Props {
     let mut props = vec![0u8; nodes.len()];
     for (i, node) in nodes.iter().enumerate() {
         let i = i as u32;
-        let structural = NULLABLE | SUCCEEDS | EMPTY | EMPTY_LAST;
-        let bits = match node.kind {
+        let structural = NULLABLE | SUCCEEDS | EMPTY | EMPTY_LAST | FIXED;
+        let mut bits = match node.kind {
             NodeKind::Empty => NULLABLE | SUCCEEDS | EMPTY,
             NodeKind::Assertion => NULLABLE | EMPTY,
-            NodeKind::Literal | NodeKind::Dot | NodeKind::Class => 0,
+            NodeKind::Literal | NodeKind::Dot | NodeKind::Class => FIXED | ONE,
             NodeKind::Capture => props[(i - 1) as usize] | CAPTURES,
             NodeKind::NonCapturing => props[(i - 1) as usize],
             NodeKind::ZeroOrOne | NodeKind::ZeroOrMore | NodeKind::OneOrMore | NodeKind::Range => {
@@ -209,6 +218,9 @@ fn fold(tape: &Tape) -> Props {
                 if dead || body & EMPTY != 0 {
                     bits |= EMPTY;
                 }
+                if max == Some(min) {
+                    bits |= body & FIXED;
+                }
                 if !dead && body & CAPTURES != 0 {
                     bits |= CAPTURES;
                     if min == 0 || body & CONDITIONAL != 0 {
@@ -223,7 +235,10 @@ fn fold(tape: &Tape) -> Props {
             }
             NodeKind::Alternate => {
                 let (all, any) = combine(tape, &props, i);
-                let mut bits = (any & (NULLABLE | SUCCEEDS | CAPTURES)) | (all & EMPTY);
+                let mut bits = (any & (NULLABLE | SUCCEEDS | CAPTURES)) | (all & (EMPTY | ONE));
+                if all & ONE != 0 {
+                    bits |= FIXED;
+                }
                 if bits & CAPTURES != 0 {
                     bits |= CONDITIONAL;
                 }
@@ -235,7 +250,13 @@ fn fold(tape: &Tape) -> Props {
             _ => 0,
         };
         let pure = bits & NULLABLE == 0 || bits & EMPTY != 0;
-        props[i as usize] = if pure { bits | EMPTY_LAST } else { bits };
+        if pure {
+            bits |= EMPTY_LAST;
+        }
+        if bits & EMPTY != 0 {
+            bits |= FIXED;
+        }
+        props[i as usize] = bits;
     }
     Props(props)
 }

@@ -444,6 +444,15 @@ static:  Some(0)
 pattern: "(?:a*b*?)*"
 error:   unsupported on web backend: a repetition whose body prefers to match the empty string before consuming is not supported (the loop can end mid-iteration, which no JavaScript quantifier expresses) (at bytes 0..10 of `(?:a*b*?)*`); see SUPPORT.md
 
+pattern: "(?:.*a*)+"
+error:   unsupported on web backend: a repetition whose body has a variable-width part before an optional one is not supported (it could match differently) (at bytes 0..9 of `(?:.*a*)+`); see SUPPORT.md
+
+pattern: "(?:(?:a|b)?c*)*"
+source:  (?:(?:(?:(?:a|b)c+)|(?:(?:a|b))|(?:c+))+|(?:)|)
+flags:   dgv
+groups:  [None]
+static:  Some(0)
+
 pattern: "(?i)abc"
 source:  abc
 flags:   dgvi

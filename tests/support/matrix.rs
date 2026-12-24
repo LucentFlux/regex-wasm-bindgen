@@ -182,7 +182,7 @@ pub const REJECTIONS: &[Rejection] = &[
         example: "(?:a*b*?)*",
         message: "a repetition whose body prefers to match the empty string before consuming",
         reason: "Nullable repetition bodies are rewritten rather than refused (see the table \
-                 above), but one shape resists it. Upstream can leave the loop in the *middle* \
+                 above), but some shapes resist it. Upstream can leave the loop in the *middle* \
                  of an iteration, as soon as what is left of the body has an empty alternative \
                  it prefers to a consuming one: `(?:a*b*?)*` over `\"ab\"` matches `\"a\"`, \
                  because after the `a` the lazy `b*?` prefers to stop. A JavaScript quantifier \
@@ -193,6 +193,18 @@ pub const REJECTIONS: &[Rejection] = &[
                  image: upstream will not re-enter the body through a loop the current \
                  iteration is already inside, so that loop grows the iteration it is in \
                  instead of starting another one.",
+    },
+    Rejection {
+        example: "(?:.*a*)+",
+        message: "a repetition whose body has a variable-width part before an optional one",
+        reason: "The same rewrite splits an unbounded repetition's body into alternatives that \
+                 always or never consume, which turns `.*a*` into `.+a+|.+|a+`. That is only \
+                 faithful when what comes before the split has a single place to end: `regex` \
+                 keeps the longest `.*` and lets `a*` match nothing, while `.+a+` would make \
+                 `.+` give characters back first. So a part that can match more than one length \
+                 must not be followed by one that can be empty or not. Fixed-width parts \
+                 (`(?:(?:a|b)?c*)*`) are unaffected. The test is structural and errs on the side \
+                 of refusing: `(?:a*b*)*` would in fact survive the split.",
     },
     Rejection {
         example: "(?:(?:a|b|){0,20}){0,20}",

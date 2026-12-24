@@ -18,7 +18,7 @@ translates.
 >
 > The nullable-repetition row was refused outright at first, on the grounds
 > that the disagreement was not reconcilable by rewriting. That was wrong: it
-> is, for everything except the one shape below, by never emitting a
+> is, for everything except the shapes listed below, by never emitting a
 > JavaScript quantifier with a nullable body at all. That rewrite is now the
 > "repetition whose body can match the empty string" row above, and it took 89
 > entries off the vendored suite's skip list.
@@ -109,7 +109,13 @@ Error contains: `has no JavaScript equivalent`
 
 Error contains: `a repetition whose body prefers to match the empty string before consuming`
 
-Nullable repetition bodies are rewritten rather than refused (see the table above), but one shape resists it. Upstream can leave the loop in the *middle* of an iteration, as soon as what is left of the body has an empty alternative it prefers to a consuming one: `(?:a*b*?)*` over `"ab"` matches `"a"`, because after the `a` the lazy `b*?` prefers to stop. A JavaScript quantifier has nowhere to put an exit that sits halfway through its own body, so a body that can reach that state -- a nullable, empty-first subexpression after something that consumes -- is refused instead. An unbounded *lazy* quantifier anywhere in the body (`(?:\w*?|x)+?`) is refused for the mirror image: upstream will not re-enter the body through a loop the current iteration is already inside, so that loop grows the iteration it is in instead of starting another one.
+Nullable repetition bodies are rewritten rather than refused (see the table above), but some shapes resist it. Upstream can leave the loop in the *middle* of an iteration, as soon as what is left of the body has an empty alternative it prefers to a consuming one: `(?:a*b*?)*` over `"ab"` matches `"a"`, because after the `a` the lazy `b*?` prefers to stop. A JavaScript quantifier has nowhere to put an exit that sits halfway through its own body, so a body that can reach that state -- a nullable, empty-first subexpression after something that consumes -- is refused instead. An unbounded *lazy* quantifier anywhere in the body (`(?:\w*?|x)+?`) is refused for the mirror image: upstream will not re-enter the body through a loop the current iteration is already inside, so that loop grows the iteration it is in instead of starting another one.
+
+### `(?:.*a*)+`
+
+Error contains: `a repetition whose body has a variable-width part before an optional one`
+
+The same rewrite splits an unbounded repetition's body into alternatives that always or never consume, which turns `.*a*` into `.+a+|.+|a+`. That is only faithful when what comes before the split has a single place to end: `regex` keeps the longest `.*` and lets `a*` match nothing, while `.+a+` would make `.+` give characters back first. So a part that can match more than one length must not be followed by one that can be empty or not. Fixed-width parts (`(?:(?:a|b)?c*)*`) are unaffected. The test is structural and errs on the side of refusing: `(?:a*b*)*` would in fact survive the split.
 
 ### `(?:(?:a|b|){0,20}){0,20}`
 

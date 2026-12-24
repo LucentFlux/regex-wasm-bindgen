@@ -85,6 +85,8 @@ fn cases() -> Vec<(&'static str, Options)> {
         ("(?m)(?:^|a)+", d()),
         ("(?:(?:.*)*)=", d()),
         ("(?:a*b*?)*", d()),
+        ("(?:.*a*)+", d()),
+        ("(?:(?:a|b)?c*)*", d()),
         ("(?i)abc", d()),
         ("(?i)é", d()),
         ("(?i:abc)def", d()),
@@ -262,6 +264,10 @@ fn near_misses_are_accepted() {
         "(?:a?)??",
         r"\z?",
         r"\p{Alphabetic}",
+        "(?:(?:a|b)?c*)*",    // splits after a fixed-width factor
+        "(?:(?:ab[cd])?a?)*", // ...wider than one character
+        "(?:a?b{2}|a{3})*",   // non-nullable, so never split
+        "(?:(?:a+|)(?:))*",   // variable width, but nothing to split after it
     ] {
         let result = transpile(pattern, &Options::default());
         assert!(
@@ -310,7 +316,7 @@ fn render_support_md() -> String {
          >\n\
          > The nullable-repetition row was refused outright at first, on the grounds\n\
          > that the disagreement was not reconcilable by rewriting. That was wrong: it\n\
-         > is, for everything except the one shape below, by never emitting a\n\
+         > is, for everything except the shapes listed below, by never emitting a\n\
          > JavaScript quantifier with a nullable body at all. That rewrite is now the\n\
          > \"repetition whose body can match the empty string\" row above, and it took 89\n\
          > entries off the vendored suite's skip list.\n\n\
