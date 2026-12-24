@@ -1,6 +1,6 @@
 [package]
 name = "regex-wasm-bindgen"
-version = "1.11.0"
+version = "1.13.0"
 edition = "2021"
 rust-version = "1.77"
 license = "MIT OR Apache-2.0"
@@ -44,7 +44,7 @@ unstable = ["regex/unstable"]
 use_std = ["regex/use_std"]
 
 [target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
-regex = { version = "~1.11", default-features = false }
+regex = { version = "~1.13", default-features = false }
 
 [dev-dependencies]
 regex-test = "0.1.1"

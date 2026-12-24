@@ -63,12 +63,8 @@ impl<'h> OffsetMap<'h> {
         (self.utf8, self.utf16 == utf16)
     }
 
+    // An offset inside a character rounds up, matching upstream's `*_at` methods.
     pub fn to_utf16(&mut self, utf8: usize) -> usize {
-        assert!(
-            self.haystack.is_char_boundary(utf8),
-            "byte offset {} is not a character boundary",
-            utf8
-        );
         self.advance_to_utf8(utf8);
         self.utf16
     }
@@ -115,6 +111,23 @@ mod tests {
         assert_eq!(m.to_utf16(3), 2);
         assert_eq!(m.to_utf16(7), 4);
         assert_eq!(m.to_utf16(8), 5);
+    }
+
+    #[test]
+    fn mid_character_offsets_round_up() {
+        let h = "aé😀b";
+        let expected = [0, 1, 2, 2, 4, 4, 4, 4, 5];
+        for (utf8, &utf16) in expected.iter().enumerate() {
+            assert_eq!(OffsetMap::new(h).to_utf16(utf8), utf16, "byte {}", utf8);
+        }
+        // Rounding leaves a reused cursor *past* the offset asked for.
+        let mut m = OffsetMap::new(h);
+        for (utf8, &utf16) in expected.iter().enumerate() {
+            assert_eq!(m.to_utf16(utf8), utf16, "byte {}", utf8);
+        }
+        for (utf8, &utf16) in expected.iter().enumerate().rev() {
+            assert_eq!(m.to_utf16(utf8), utf16, "byte {}", utf8);
+        }
     }
 
     #[test]

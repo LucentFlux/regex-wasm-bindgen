@@ -1,10 +1,10 @@
 # regex-wasm-bindgen
 
-Drop-in replacement for [`regex`](https://docs.rs/regex) (`1.11.x`, MSRV 1.77) for smaller web `.wasm` binaries. Re-exports `regex` on native and WASI targets; on `wasm32-unknown-unknown` (default `js` feature; disabling it is a `compile_error!`), translates patterns to JavaScript `RegExp` (`v`/`d` flags -- Node 20+, Safari 17+, evergreen Chrome/Firefox).
+Drop-in replacement for [`regex`](https://docs.rs/regex) (`1.13.x`, MSRV 1.77) for smaller web `.wasm` binaries. Re-exports `regex` on native and WASI targets; on `wasm32-unknown-unknown` (default `js` feature; disabling it is a `compile_error!`), translates patterns to JavaScript `RegExp` (`v`/`d` flags -- Node 20+, Safari 17+, evergreen Chrome/Firefox).
 
 ```toml
 [dependencies]
-regex = { package = "regex-wasm-bindgen", version = "1.11" }
+regex = { package = "regex-wasm-bindgen", version = "1.13" }
 ```
 
 ## Binary size
@@ -28,7 +28,7 @@ regex = { package = "regex-wasm-bindgen", version = "1.11" }
 
 ## Caveats
 
-On the web backend, JS engines backtrack (no linear-time guarantee), `RegexSet` probes patterns sequentially, `size_limit` is inert, `shortest_match` returns the full leftmost-first end offset, Unicode properties and case folding follow the host engine's Unicode version, and `regex::bytes` is native-only. Unsupported patterns fail at `Regex::new` (`unsupported on web backend:`) -- see [`SUPPORT.md`](SUPPORT.md) for the construct and rejection matrix.
+On the web backend, JS engines backtrack (no linear-time guarantee), `RegexSet` probes patterns sequentially, `size_limit` is inert, `shortest_match` returns the full leftmost-first end offset, Unicode properties and case folding follow the host engine's Unicode version, and `regex::bytes` (`bytes::regex!` included) is native-only. Unsupported patterns fail at `Regex::new` (`unsupported on web backend:`) -- see [`SUPPORT.md`](SUPPORT.md) for the construct and rejection matrix.
 
 ## License
 

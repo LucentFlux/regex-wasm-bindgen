@@ -1,7 +1,7 @@
 # Vendored upstream testdata
 
-A verbatim copy of `testdata/` from the [`regex` 1.11.3
-release](https://crates.io/crates/regex/1.11.3) -- exactly the files upstream's
+A verbatim copy of `testdata/` from the [`regex` 1.13.2
+release](https://crates.io/crates/regex/1.13.2) -- exactly the files upstream's
 `tests/lib.rs` loads, no local edits. `tests/upstream.rs` runs them against
 both backends; web-backend divergences are recorded in its `SKIP_WEB` list,
 never by editing these files.

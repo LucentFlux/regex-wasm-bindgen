@@ -19,7 +19,7 @@ bench = []
 
 [dependencies]
 regex-wasm-bindgen = { path = "../..", optional = true }
-regex = { version = "~1.11", optional = true }
+regex = { version = "~1.13", optional = true }
 
 [profile.release]
 opt-level = "z"
